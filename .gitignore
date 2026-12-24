@@ -1,0 +1,32 @@
+# Rust build artifacts
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Packaged binaries, debug symbols & updater scratch files
+*.exe
+*.msi
+*.pdb
+*.old
+*.new
+release/
+out/
+
+# Node / temporary outputs
+node_modules/
+dist/
+*.log
+
+# Signing keys & local environment secrets (never commit!)
+*.key
+*.pem
+*.pfx
+.env
+.env.*
+
+# Editor & OS files
+.vscode/
+.idea/
+.gemini/
+.DS_Store
+Thumbs.db

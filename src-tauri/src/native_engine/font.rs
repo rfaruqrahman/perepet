@@ -1,0 +1,117 @@
+use super::canvas::PremulBgraCanvas;
+
+/// Crisp 5x7 pixel-art bitmap glyphs for minimal menu UI ("SETTING", "PET", "SIZE", "1", "2", "3", "S", "M", "L").
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00001, 0b10001, 0b01110],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        _ => [0; 7],
+    }
+}
+
+pub fn measure_text_logical(text: &str, px_size: f64) -> (f64, f64) {
+    let count = text.chars().count();
+    if count == 0 {
+        return (0.0, 0.0);
+    }
+    let w = (count as f64 * 6.0 - 1.0) * px_size;
+    let h = 7.0 * px_size;
+    (w, h)
+}
+
+pub fn draw_text_logical(
+    canvas: &mut PremulBgraCanvas<'_>,
+    text: &str,
+    x: f64,
+    y: f64,
+    px_size: f64,
+    rgb: (u8, u8, u8),
+) {
+    let mut cursor_x = x;
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (ry, &bits) in rows.iter().enumerate() {
+            for rx in 0..5 {
+                if (bits & (1 << (4 - rx))) != 0 {
+                    canvas.fill_rect_logical(
+                        cursor_x + rx as f64 * px_size,
+                        y + ry as f64 * px_size,
+                        px_size,
+                        px_size,
+                        rgb,
+                    );
+                }
+            }
+        }
+        cursor_x += 6.0 * px_size;
+    }
+}
+
+/// Draws crisp 10x10 pixel-art gear icon at `(x, y)` with logical unit `unit`.
+pub fn draw_gear_icon(
+    canvas: &mut PremulBgraCanvas<'_>,
+    x: f64,
+    y: f64,
+    unit: f64,
+    fg: (u8, u8, u8),
+    hole: (u8, u8, u8),
+) {
+    const PATTERN: [&str; 10] = [
+        "....##....",
+        ".##.##.##.",
+        ".########.",
+        "..######..",
+        "####..####",
+        "####..####",
+        "..######..",
+        ".########.",
+        ".##.##.##.",
+        "....##....",
+    ];
+    for (ry, row) in PATTERN.iter().enumerate() {
+        for (rx, ch) in row.chars().enumerate() {
+            if ch == '#' {
+                canvas.fill_rect_logical(x + rx as f64 * unit, y + ry as f64 * unit, unit, unit, fg);
+            }
+        }
+    }
+    canvas.fill_rect_logical(x + 4.0 * unit, y + 4.0 * unit, 2.0 * unit, 2.0 * unit, hole);
+}
+
+/// Draws crisp 8x8 pixel-art left arrow at `(x, y)` with logical unit `unit`.
+pub fn draw_back_arrow(
+    canvas: &mut PremulBgraCanvas<'_>,
+    x: f64,
+    y: f64,
+    unit: f64,
+    fg: (u8, u8, u8),
+) {
+    const PATTERN: [&str; 8] = [
+        "........",
+        "...#....",
+        "..#.....",
+        ".######.",
+        ".######.",
+        "..#.....",
+        "...#....",
+        "........",
+    ];
+    for (ry, row) in PATTERN.iter().enumerate() {
+        for (rx, ch) in row.chars().enumerate() {
+            if ch == '#' {
+                canvas.fill_rect_logical(x + rx as f64 * unit, y + ry as f64 * unit, unit, unit, fg);
+            }
+        }
+    }
+}
