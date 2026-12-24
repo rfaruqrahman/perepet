@@ -29,7 +29,8 @@ impl AppPreferences {
         let Some(raw) = raw else {
             return Self::default();
         };
-        let mut parsed: Self = serde_json::from_str(&raw).unwrap_or_default();
+        let clean = raw.trim_start_matches('\u{feff}');
+        let mut parsed: Self = serde_json::from_str(clean).unwrap_or_default();
         parsed.pet_count = parsed.pet_count.clamp(1, 3);
         parsed
     }
@@ -82,13 +83,38 @@ impl AppPreferences {
 }
 
 fn prefs_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .map(|p| p.join("Perepet").join("prefs.json"))
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("Perepet").join("prefs.json"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(PathBuf::from).map(|p| {
+            p.join("Library")
+                .join("Application Support")
+                .join("Perepet")
+                .join("prefs.json")
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .map(|p| p.join(".config").join("perepet").join("prefs.json"))
+    }
 }
 
 fn legacy_prefs_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .map(|p| p.join("DesktopPetBear").join("prefs.json"))
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("DesktopPetBear").join("prefs.json"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
 }

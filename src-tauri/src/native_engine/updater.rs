@@ -1,17 +1,7 @@
 use serde::Deserialize;
-use std::ffi::c_void;
 use std::fs;
-use std::mem::size_of;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr::{null, null_mut};
-
-use windows_sys::Win32::Networking::WinHttp::{
-    WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
-    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
-    WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-    WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE,
-};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const DEFAULT_MANIFEST_URL: &str =
@@ -21,11 +11,23 @@ const MAX_MANIFEST_BYTES: usize = 64 * 1024; // 64 KB
 const MAX_BINARY_BYTES: usize = 16 * 1024 * 1024; // 16 MB safety cap
 
 #[derive(Debug, Clone, Deserialize)]
+struct RawUpdateManifest {
+    version: String,
+    download_url: String,
+    sha256: String,
+    #[serde(default)]
+    macos_download_url: Option<String>,
+    #[serde(default)]
+    macos_sha256: Option<String>,
+    #[serde(default)]
+    notes: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct UpdateManifest {
     pub version: String,
     pub download_url: String,
     pub sha256: String,
-    #[serde(default)]
     pub notes: String,
 }
 
@@ -59,7 +61,6 @@ pub enum UpdateEvent {
 }
 
 /// Removes leftover `<exe>.old` / `<exe>.new` created during a previous atomic self-update.
-/// Retries briefly on a tiny background thread so the exiting old process can finish unmapping.
 pub fn cleanup_old_binary_on_startup() {
     if let Ok(exe) = std::env::current_exe() {
         let old = append_ext(&exe, "old");
@@ -87,43 +88,59 @@ pub fn manifest_url() -> String {
         .unwrap_or_else(|| DEFAULT_MANIFEST_URL.to_string())
 }
 
-/// Checks GitHub Releases (or `PEREPET_UPDATE_URL`) for a newer SemVer release.
+/// Checks GitHub Releases (or `PEREPET_UPDATE_URL`) for a newer SemVer release for the active OS.
 pub fn check_for_update() -> Result<Option<UpdateManifest>, String> {
     let url = manifest_url();
     let allow_local_http = std::env::var("PEREPET_UPDATE_URL").is_ok();
     validate_url(&url, allow_local_http)?;
 
     let body = http_get_bytes(&url, MAX_MANIFEST_BYTES)?;
-    let manifest: UpdateManifest =
+    let raw: RawUpdateManifest =
         serde_json::from_slice(&body).map_err(|e| format!("Invalid manifest JSON: {e}"))?;
 
-    validate_url(&manifest.download_url, allow_local_http)?;
-    let clean_hash = manifest.sha256.trim().to_ascii_lowercase();
+    let (download_url, sha256) = {
+        #[cfg(target_os = "macos")]
+        {
+            match (raw.macos_download_url, raw.macos_sha256) {
+                (Some(u), Some(h)) if !u.trim().is_empty() && !h.trim().is_empty() => (u, h),
+                _ => return Ok(None),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (&raw.macos_download_url, &raw.macos_sha256);
+            (raw.download_url, raw.sha256)
+        }
+    };
+
+    validate_url(&download_url, allow_local_http)?;
+    let clean_hash = sha256.trim().to_ascii_lowercase();
     if clean_hash.len() != 64 || !clean_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Manifest missing valid SHA-256 checksum".to_string());
     }
 
-    if is_newer_version(&manifest.version, CURRENT_VERSION) {
+    if is_newer_version(&raw.version, CURRENT_VERSION) {
         Ok(Some(UpdateManifest {
-            version: manifest.version.trim().trim_start_matches('v').to_string(),
-            download_url: manifest.download_url,
+            version: raw.version.trim().trim_start_matches('v').to_string(),
+            download_url,
             sha256: clean_hash,
-            notes: manifest.notes,
+            notes: raw.notes,
         }))
     } else {
         Ok(None)
     }
 }
 
-/// Downloads the updated `.exe`, verifies PE header + SHA-256, and writes it to `<exe>.new`.
-pub fn download_and_verify_update(download_url: &str, expected_sha256: &str) -> Result<PathBuf, String> {
+/// Downloads the updated binary, verifies executable magic + SHA-256, and writes `<exe>.new`.
+pub fn download_and_verify_update(
+    download_url: &str,
+    expected_sha256: &str,
+) -> Result<PathBuf, String> {
     let allow_local_http = std::env::var("PEREPET_UPDATE_URL").is_ok();
     validate_url(download_url, allow_local_http)?;
 
     let bytes = http_get_bytes(download_url, MAX_BINARY_BYTES)?;
-    if bytes.len() < 1024 || bytes[0] != b'M' || bytes[1] != b'Z' {
-        return Err("Downloaded file is not a valid Windows executable".to_string());
-    }
+    verify_binary_header(&bytes)?;
 
     let actual = sha256_hex(&bytes);
     if !actual.eq_ignore_ascii_case(expected_sha256.trim()) {
@@ -136,11 +153,41 @@ pub fn download_and_verify_update(download_url: &str, expected_sha256: &str) -> 
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve exe path: {e}"))?;
     let staged = append_ext(&exe, "new");
     fs::write(&staged, &bytes).map_err(|e| format!("Cannot write staged update: {e}"))?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&staged, fs::Permissions::from_mode(0o755));
+    }
+
     Ok(staged)
 }
 
-/// Atomically swaps `<exe>` with the verified `<exe>.new` and launches the updated binary.
-/// Caller MUST release the single-instance mutex and remove the tray icon right before calling!
+fn verify_binary_header(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 1024 {
+        return Err("Downloaded binary is unexpectedly small".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if bytes[0] != b'M' || bytes[1] != b'Z' {
+            return Err("Downloaded file is not a valid Windows executable".to_string());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let magic = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let valid = matches!(
+            magic,
+            0xCAFE_BABE | 0xBEBA_FECA | 0xFEED_FACF | 0xCFFA_EDFE | 0xFEED_FACE | 0xCEFA_EDFE
+        );
+        if !valid {
+            return Err("Downloaded file is not a valid macOS Mach-O binary".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Atomically swaps `<exe>` with the verified `<exe>.new` and relaunches the updated binary.
 pub fn apply_staged_and_relaunch(staged_path: &Path) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve exe path: {e}"))?;
     let old = append_ext(&exe, "old");
@@ -149,9 +196,26 @@ pub fn apply_staged_and_relaunch(staged_path: &Path) -> Result<(), String> {
     fs::rename(&exe, &old).map_err(|e| format!("Failed to park current binary: {e}"))?;
 
     if let Err(err) = fs::rename(staged_path, &exe) {
-        // Roll back immediately so the user's installation is never broken
         let _ = fs::rename(&old, &exe);
         return Err(format!("Failed to activate updated binary: {err}"));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        // Re-sign ad-hoc on Apple Silicon and relaunch `.app` bundle cleanly if inside one
+        let _ = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&exe)
+            .status();
+        if let Some(app_bundle) = find_enclosing_app_bundle(&exe) {
+            Command::new("/usr/bin/open")
+                .arg("-n")
+                .arg(app_bundle)
+                .args(["--args", "--updated"])
+                .spawn()
+                .map_err(|e| format!("Updated binary swapped, failed to relaunch app: {e}"))?;
+            return Ok(());
+        }
     }
 
     Command::new(&exe)
@@ -159,6 +223,24 @@ pub fn apply_staged_and_relaunch(staged_path: &Path) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Updated binary swapped, failed to relaunch: {e}"))?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn find_enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()? != "Contents" {
+        return None;
+    }
+    let bundle = contents_dir.parent()?;
+    if bundle.extension()? == "app" {
+        Some(bundle.to_path_buf())
+    } else {
+        None
+    }
 }
 
 fn append_ext(path: &Path, suffix: &str) -> PathBuf {
@@ -196,12 +278,23 @@ pub fn is_newer_version(remote: &str, current: &str) -> bool {
     }
 }
 
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// Zero-dependency native Windows WinHTTP GET with TLS, system proxy, and redirect support.
+#[cfg(target_os = "windows")]
 fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpCloseHandle, WinHttpConnect, WinHttpCrackUrl, WinHttpOpen, WinHttpOpenRequest,
+        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+        WinHttpSendRequest, WinHttpSetTimeouts, URL_COMPONENTS,
+        WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_QUERY_FLAG_NUMBER,
+        WINHTTP_QUERY_STATUS_CODE,
+    };
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
     unsafe {
         let url_wide = to_wide(url);
         let mut host_buf = vec![0u16; 256];
@@ -228,7 +321,7 @@ fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         }
         path_buf.push(0);
 
-        let is_https = comps.nScheme == 2; // INTERNET_SCHEME_HTTPS
+        let is_https = comps.nScheme == 2;
         let port = comps.nPort;
 
         let ua = to_wide(&format!("Perepet/{CURRENT_VERSION}"));
@@ -269,16 +362,7 @@ fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
 
         let result = (|| -> Result<Vec<u8>, String> {
             let hdrs = to_wide("Cache-Control: no-cache\r\n");
-            if WinHttpSendRequest(
-                req,
-                hdrs.as_ptr(),
-                u32::MAX,
-                null(),
-                0,
-                0,
-                0,
-            ) == 0
-            {
+            if WinHttpSendRequest(req, hdrs.as_ptr(), u32::MAX, null(), 0, 0, 0) == 0 {
                 return Err("Network request failed".to_string());
             }
 
@@ -341,6 +425,33 @@ fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
         WinHttpCloseHandle(session);
         result
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn http_get_bytes(url: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let output = Command::new("/usr/bin/curl")
+        .args([
+            "-fsSL",
+            "--max-time",
+            "25",
+            "--max-filesize",
+            &max_bytes.to_string(),
+            "-A",
+            &format!("Perepet/{CURRENT_VERSION}"),
+            "-H",
+            "Cache-Control: no-cache",
+            url,
+        ])
+        .output()
+        .map_err(|e| format!("Failed to launch curl: {e}"))?;
+
+    if !output.status.success() {
+        return Err(format!("HTTP fetch failed (curl exit {:?})", output.status.code()));
+    }
+    if output.stdout.len() > max_bytes {
+        return Err("Download exceeds safety size limit".to_string());
+    }
+    Ok(output.stdout)
 }
 
 /// Compact FIPS 180-4 SHA-256 implementation (zero external crypto crates).

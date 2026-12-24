@@ -12,8 +12,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
-    MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+    MonitorFromPoint, MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -43,8 +43,11 @@ use super::assets::{
 use super::autostart;
 use super::behavior::{BehaviorState, PetBehavior, WorkArea};
 use super::canvas::PremulBgraCanvas;
+use super::font::draw_heart_emote;
 use super::menu::{MenuAction, MenuSide, MenuView, PetMenuState};
 use super::prefs::AppPreferences;
+use super::surfaces;
+use super::toy::{self, AimSession, TossedToy, ToyKind};
 use super::tray::{self, TrayCommand, TrayIcon, WM_TRAY_ICON};
 use super::updater::{self, UpdateEvent, UpdateState};
 
@@ -260,6 +263,15 @@ impl PetInstance {
             }
         }
 
+        // 1b. Draw floating chunky pixel-art heart emote above head when active
+        if let Some(progress) = self.behavior.heart_emote_progress(Instant::now()) {
+            let sway = ((progress * std::f64::consts::TAU).sin() * 3.0 * dpi_scale).round() as i32;
+            let base_y = (dst_y as f64 + 12.0 * total_scale) - (18.0 * dpi_scale * progress);
+            let cy = (base_y.round() as i32).max((10.0 * dpi_scale).round() as i32);
+            let unit_phys = (1.5 * dpi_scale).round().max(2.0) as i32;
+            draw_heart_emote(&mut canvas, anchor_x + sway, cy, unit_phys);
+        }
+
         // 2. Draw right-click popup menu on top if open
         if self.menu.open {
             self.menu.render(
@@ -312,6 +324,11 @@ struct AppState {
     update_tx: Sender<UpdateEvent>,
     update_rx: Receiver<UpdateEvent>,
     taskbar_created_msg: u32,
+    own_pid: u32,
+    active_toy: Option<TossedToy>,
+    aim_session: Option<AimSession>,
+    aim_requester_idx: Option<usize>,
+    last_perch_check: Instant,
     last_tick: Instant,
     timer_interval_ms: u32,
 }
@@ -321,6 +338,7 @@ impl AppState {
         let cursor_arrow = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
         let cursor_hand = unsafe { LoadCursorW(null_mut(), IDC_HAND) };
         let (update_tx, update_rx) = mpsc::channel();
+        let now = Instant::now();
         Self {
             hinstance,
             class_wide: to_wide(WINDOW_CLASS),
@@ -339,7 +357,12 @@ impl AppState {
             update_tx,
             update_rx,
             taskbar_created_msg,
-            last_tick: Instant::now(),
+            own_pid: std::process::id(),
+            active_toy: None,
+            aim_session: None,
+            aim_requester_idx: None,
+            last_perch_check: now,
+            last_tick: now,
             timer_interval_ms: 50,
         }
     }
@@ -507,12 +530,14 @@ impl AppState {
             return;
         }
 
-        let target_ms = if self.pets.iter().any(|p| {
-            matches!(
-                p.behavior.state,
-                BehaviorState::Falling | BehaviorState::Dragging
-            ) || p.pending_single_click.is_some()
-        }) {
+        let target_ms = if self.active_toy.is_some()
+            || self.pets.iter().any(|p| {
+                matches!(
+                    p.behavior.state,
+                    BehaviorState::Falling | BehaviorState::Dragging
+                ) || p.pending_single_click.is_some()
+            })
+        {
             16
         } else if self
             .pets
@@ -555,7 +580,65 @@ impl AppState {
         let size = self.prefs.pet_size;
         let auto = self.autostart_enabled;
         let upd = self.update_state.clone();
+        let own_pid = self.own_pid;
 
+        // 1. Validate perched host windows for pets AND active toy (ride along when moved, fall when closed/minimized/covered)
+        let toy_is_perched = self
+            .active_toy
+            .as_ref()
+            .map_or(false, |t| t.perch_hwnd.is_some());
+        let should_check_perch = (toy_is_perched
+            || self.pets.iter().any(|p| p.behavior.perch_hwnd.is_some()))
+            && now.duration_since(self.last_perch_check) >= Duration::from_millis(55);
+        if should_check_perch {
+            self.last_perch_check = now;
+            for pet in &mut self.pets {
+                let Some(raw_hwnd) = pet.behavior.perch_hwnd else {
+                    continue;
+                };
+                let target_hwnd = raw_hwnd as HWND;
+                let host_wa = query_work_area_for_hwnd(target_hwnd);
+                let pw = pet.phys_w();
+                let ph = pet.phys_h();
+                let dpi = pet.dpi_scale;
+                let pet_cx = pet.behavior.pos_x.round() as i32 + pw / 2;
+
+                if let Some(surf) =
+                    surfaces::validate_perch(target_hwnd, pet_cx, own_pid, host_wa, dpi)
+                {
+                    if pet
+                        .behavior
+                        .follow_perch_move(surf.left, surf.top, surf.right, pw, ph, dpi)
+                    {
+                        pet.move_window_only(true);
+                    }
+                } else {
+                    pet.behavior.detach_perch_and_fall(dpi);
+                    pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                }
+            }
+
+            if let Some(ref mut toy) = self.active_toy {
+                if let Some(raw_hwnd) = toy.perch_hwnd {
+                    let target_hwnd = raw_hwnd as HWND;
+                    let host_wa = query_work_area_for_hwnd(target_hwnd);
+                    let toy_cx = toy.center_x_phys().round() as i32;
+                    if let Some(surf) = surfaces::validate_perch(
+                        target_hwnd,
+                        toy_cx,
+                        own_pid,
+                        host_wa,
+                        toy.dpi_scale,
+                    ) {
+                        toy.follow_perch_move(surf.left, surf.top, surf.right);
+                    } else {
+                        toy.detach_perch_and_fall();
+                    }
+                }
+            }
+        }
+
+        // 2. Tick individual pet animations, movement, and mid-fall window landing
         for pet in &mut self.pets {
             let mut redraw = false;
 
@@ -573,14 +656,178 @@ impl AppState {
             let pw = pet.phys_w();
             let ph = pet.phys_h();
             let dpi = pet.dpi_scale;
-            let (anim_redraw, moved) =
+            let (anim_redraw, moved, falling_prev_foot_y) =
                 pet.behavior
                     .tick(now, dt, &mut self.assets, wa, pw, ph, dpi);
 
+            let mut landed_on_window = false;
+            if let Some(prev_foot_y) = falling_prev_foot_y {
+                if pet.behavior.state == BehaviorState::Falling {
+                    let new_foot_y = pet.behavior.pos_y.round() as i32 + ph;
+                    let pet_cx = pet.behavior.pos_x.round() as i32 + pw / 2;
+                    let windows = surfaces::enumerate_app_windows(own_pid, wa, dpi);
+                    if let Some(surf) = surfaces::find_landing_surface(
+                        &windows,
+                        wa,
+                        pet_cx,
+                        prev_foot_y - 2,
+                        new_foot_y + 2,
+                        dpi,
+                    ) {
+                        pet.behavior.attach_perch(
+                            surf.hwnd as isize,
+                            surf.left,
+                            surf.top,
+                            surf.right,
+                            pw,
+                            ph,
+                            dpi,
+                        );
+                        landed_on_window = true;
+                        redraw = true;
+                    }
+                }
+            }
+
             if redraw || anim_redraw {
                 pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                if landed_on_window {
+                    pet.move_window_only(true);
+                }
             } else if moved {
                 pet.move_window_only(false);
+            }
+        }
+
+        // 3. Tick throwable snack / mini toy physics (supports open windows & taskbar!) & sprint chase + catch!
+        let mut toy_expired = false;
+        let mut toy_snapshot: Option<(f64, bool, bool, Option<isize>)> = None;
+        if let Some(ref mut toy) = self.active_toy {
+            let toy_wa = query_work_area_for_hwnd(toy.hwnd);
+            toy.tick(dt, toy_wa, own_pid);
+            if toy.is_expired(now) {
+                toy_expired = true;
+            } else {
+                let dist_to_floor =
+                    toy_wa.bottom as f64 - (toy.pos_y + toy.phys_size as f64);
+                let near_floor = toy.grounded || dist_to_floor <= 90.0 * toy.dpi_scale;
+                toy_snapshot = Some((toy.center_x_phys(), toy.grounded, near_floor, toy.perch_hwnd));
+            }
+        }
+
+        if toy_expired {
+            self.active_toy = None;
+            for pet in &mut self.pets {
+                if pet.behavior.state == BehaviorState::Chasing {
+                    pet.behavior.stop_chasing_to_idle();
+                    pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                }
+            }
+        } else if let Some((toy_cx, toy_grounded, near_floor, toy_perch_hwnd)) = toy_snapshot {
+            // If snack landed on the taskbar and ALL pets are currently perched on windows,
+            // let a perched pet hop off eagerly to go eat/catch it!
+            if toy_grounded
+                && toy_perch_hwnd.is_none()
+                && !self.pets.is_empty()
+                && self.pets.iter().all(|p| p.behavior.perch_hwnd.is_some())
+            {
+                for pet in &mut self.pets {
+                    let pet_dpi = pet.dpi_scale;
+                    pet.behavior.detach_perch_and_fall(pet_dpi);
+                    pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                }
+            }
+
+            if toy_grounded || (toy_perch_hwnd.is_none() && near_floor) {
+                let mut winner: Option<(usize, f64)> = None;
+                for (i, pet) in self.pets.iter_mut().enumerate() {
+                    if !pet.behavior.can_chase_surface(toy_perch_hwnd) {
+                        if pet.behavior.state == BehaviorState::Chasing {
+                            pet.behavior.stop_chasing_to_idle();
+                            pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                        }
+                        continue;
+                    }
+                    let pw = pet.phys_w() as f64;
+                    let mut target_win_x = toy_cx - pw * 0.5;
+                    if let Some((pl, pr)) = pet.behavior.perch_bounds {
+                        let inset = (10.0 * pet.dpi_scale).round();
+                        let lo = (pl as f64 + inset) - pw * 0.5;
+                        let hi = ((pr as f64 - inset) - pw * 0.5).max(lo);
+                        target_win_x = target_win_x.clamp(lo, hi);
+                    }
+                    if pet.behavior.set_chase_target(target_win_x) {
+                        pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                    }
+                    if toy_grounded {
+                        let pet_cx = pet.behavior.pos_x + pw * 0.5;
+                        let dist = (pet_cx - toy_cx).abs();
+                        if dist <= 28.0 * pet.dpi_scale {
+                            if winner.map_or(true, |(_, best)| dist < best) {
+                                winner = Some((i, dist));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((winner_idx, _)) = winner {
+                    self.active_toy = None;
+                    for (i, pet) in self.pets.iter_mut().enumerate() {
+                        if i == winner_idx {
+                            pet.behavior.finish_chase_catch(true);
+                            pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                        } else if pet.behavior.state == BehaviorState::Chasing {
+                            pet.behavior.finish_chase_catch(false);
+                            pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Inter-pet social interactions (face each other + floating pixel heart emote!)
+        if self.pets.len() >= 2 && self.active_toy.is_none() {
+            let mut greet_pair: Option<(usize, usize)> = None;
+            'pair_scan: for i in 0..self.pets.len() {
+                if !self.pets[i].behavior.can_socialize(now) {
+                    continue;
+                }
+                for j in (i + 1)..self.pets.len() {
+                    if !self.pets[j].behavior.can_socialize(now) {
+                        continue;
+                    }
+                    if self.pets[i].behavior.perch_hwnd != self.pets[j].behavior.perch_hwnd {
+                        continue;
+                    }
+                    let dpi = self.pets[i].dpi_scale;
+                    if (self.pets[i].behavior.pos_y - self.pets[j].behavior.pos_y).abs()
+                        > 16.0 * dpi
+                    {
+                        continue;
+                    }
+                    let cx_i = self.pets[i].behavior.pos_x + self.pets[i].phys_w() as f64 * 0.5;
+                    let cx_j = self.pets[j].behavior.pos_x + self.pets[j].phys_w() as f64 * 0.5;
+                    let dist = (cx_i - cx_j).abs();
+                    if dist <= 96.0 * dpi {
+                        let pair = if cx_i <= cx_j { (i, j) } else { (j, i) };
+                        greet_pair = Some(pair);
+                        break 'pair_scan;
+                    }
+                }
+            }
+
+            if let Some((left_idx, right_idx)) = greet_pair {
+                let do_jump = fastrand::f64() < 0.35;
+                self.pets[left_idx]
+                    .behavior
+                    .trigger_social_greet(Direction::Right, do_jump);
+                self.pets[right_idx]
+                    .behavior
+                    .trigger_social_greet(Direction::Left, do_jump);
+                self.pets[left_idx]
+                    .render_and_present(&mut self.assets, count, size, auto, &upd);
+                self.pets[right_idx]
+                    .render_and_present(&mut self.assets, count, size, auto, &upd);
             }
         }
 
@@ -603,12 +850,18 @@ fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
 
 /// Shows or hides all pet windows cleanly outside any `APP` RefCell borrow.
 fn set_pets_visible_safe(visible: bool) {
+    if !visible {
+        cancel_aim_mode_safe();
+    }
     let hwnds: Vec<(HWND, i32, i32, i32, i32)> = with_app(|app| {
         if app.pets_visible == visible {
             return Vec::new();
         }
         app.pets_visible = visible;
         app.last_tick = Instant::now();
+        if !visible {
+            app.active_toy = None;
+        }
 
         let count = app.prefs.pet_count;
         let size = app.prefs.pet_size;
@@ -617,6 +870,9 @@ fn set_pets_visible_safe(visible: bool) {
         let mut out = Vec::with_capacity(app.pets.len());
 
         for pet in &mut app.pets {
+            if !visible {
+                pet.behavior.stop_chasing_to_idle();
+            }
             if !visible && pet.menu.close() {
                 pet.behavior.set_menu_open(false);
                 pet.render_and_present(&mut app.assets, count, size, auto, &upd);
@@ -869,6 +1125,23 @@ fn query_work_area_for_hwnd(hwnd: HWND) -> WorkArea {
     query_primary_work_area()
 }
 
+fn query_work_area_for_point(x: i32, y: i32) -> WorkArea {
+    unsafe {
+        let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            return WorkArea {
+                left: mi.rcWork.left,
+                top: mi.rcWork.top,
+                right: mi.rcWork.right,
+                bottom: mi.rcWork.bottom,
+            };
+        }
+    }
+    query_primary_work_area()
+}
+
 fn get_cursor_screen() -> (i32, i32) {
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
@@ -885,8 +1158,232 @@ fn get_window_origin(hwnd: HWND) -> (i32, i32) {
     (rc.left, rc.top)
 }
 
-fn handle_menu_action(app: &mut AppState, idx: usize, action: MenuAction) -> Option<u8> {
+enum DeferredMenuAction {
+    SetPetCount(u8),
+    StartAimToy(ToyKind, Option<usize>),
+}
+
+/// Cancels any active Aim & Throw session safely outside `APP` RefCell borrow.
+fn cancel_aim_mode_safe() {
+    let old = with_app(|app| {
+        app.aim_requester_idx = None;
+        app.aim_session.take()
+    })
+    .flatten();
+    drop(old);
+}
+
+/// Enters interactive Aim & Throw mode so the user chooses exactly where & how to throw the snack/toy!
+fn start_aim_mode_safe(kind: ToyKind, requester_idx: Option<usize>) {
+    set_pets_visible_safe(true);
+    cancel_aim_mode_safe();
+
+    let prep = with_app(|app| {
+        let dpi = requester_idx
+            .and_then(|i| app.pets.get(i))
+            .or_else(|| app.pets.first())
+            .map(|p| p.dpi_scale)
+            .unwrap_or(1.0);
+        (app.hinstance, dpi)
+    });
+    let Some((hinstance, dpi)) = prep else {
+        return;
+    };
+
+    let cursor = get_cursor_screen();
+    let session = AimSession::spawn(hinstance, kind, cursor, dpi);
+    with_app(|app| {
+        app.aim_session = session;
+        app.aim_requester_idx = requester_idx;
+    });
+}
+
+/// Launches the chosen snack/toy at the exact screen position & fling velocity chosen by the user!
+fn launch_aimed_toy_safe(
+    kind: ToyKind,
+    start_cx: i32,
+    start_cy: i32,
+    vel_x: f64,
+    vel_y: f64,
+    requester_idx: Option<usize>,
+) {
+    let prep = with_app(|app| {
+        let old = app.active_toy.take();
+        let hinstance = app.hinstance;
+        let dpi = requester_idx
+            .and_then(|i| app.pets.get(i))
+            .or_else(|| app.pets.first())
+            .map(|p| p.dpi_scale)
+            .unwrap_or(1.0);
+        (old, hinstance, dpi)
+    });
+
+    let Some((old_toy, hinstance, dpi)) = prep else {
+        return;
+    };
+    drop(old_toy);
+
+    let wa = query_work_area_for_point(start_cx, start_cy);
+    let new_toy = TossedToy::spawn_thrown(hinstance, kind, wa, start_cx, start_cy, vel_x, vel_y, dpi);
+    with_app(|app| {
+        app.active_toy = new_toy;
+        app.last_tick = Instant::now();
+        app.update_timer_cadence();
+    });
+}
+
+/// Window procedure for the 0 KB invisible click/drag catcher during interactive Aim & Throw mode.
+unsafe extern "system" fn aim_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEMOVE => {
+            let cursor = get_cursor_screen();
+            with_app(|app| {
+                if let Some(ref mut aim) = app.aim_session {
+                    if aim.capture_hwnd == hwnd {
+                        aim.update_cursor(cursor);
+                    }
+                }
+            });
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let cursor = get_cursor_screen();
+            SetCapture(hwnd);
+            with_app(|app| {
+                if let Some(ref mut aim) = app.aim_session {
+                    if aim.capture_hwnd == hwnd {
+                        aim.press_screen = Some(cursor);
+                        aim.update_cursor(cursor);
+                    }
+                }
+            });
+            0
+        }
+        WM_LBUTTONUP => {
+            // IMPORTANT: extract press_screen & take aim_session BEFORE ReleaseCapture(),
+            // because ReleaseCapture() synchronously sends WM_CAPTURECHANGED!
+            let release = get_cursor_screen();
+            let launch = with_app(|app| {
+                let is_ready = app
+                    .aim_session
+                    .as_ref()
+                    .map_or(false, |a| a.capture_hwnd == hwnd && a.press_screen.is_some());
+                if !is_ready {
+                    return None;
+                }
+                let aim = app.aim_session.take()?;
+                let kind = aim.kind;
+                let req = app.aim_requester_idx.take();
+                let (px, py) = aim.press_screen?;
+                let dpi = aim.dpi_scale;
+                let dx = (release.0 - px) as f64;
+                let dy = (release.1 - py) as f64;
+                let (vx, vy) = if dx.hypot(dy) < 12.0 * dpi {
+                    // Quick click: playful pop right at cursor (hops cleanly above a title bar if clicked near edge!)
+                    (0.0, -210.0 * dpi)
+                } else {
+                    // Click & drag: fling smoothly in the exact dragged direction & speed!
+                    let fx = (dx * 3.4).clamp(-980.0 * dpi, 980.0 * dpi);
+                    let fy = (dy * 3.4 - 110.0 * dpi).clamp(-880.0 * dpi, 420.0 * dpi);
+                    (fx, fy)
+                };
+                Some((aim, kind, vx, vy, req))
+            })
+            .flatten();
+
+            ReleaseCapture();
+
+            if let Some((old_aim, kind, vx, vy, req)) = launch {
+                drop(old_aim);
+                launch_aimed_toy_safe(kind, release.0, release.1, vx, vy, req);
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            ReleaseCapture();
+            cancel_aim_mode_safe();
+            0
+        }
+        WM_KEYDOWN => {
+            if wparam == VK_ESCAPE as usize {
+                ReleaseCapture();
+                cancel_aim_mode_safe();
+            }
+            0
+        }
+        WM_ACTIVATE => {
+            if loword(wparam) as u32 == WA_INACTIVE {
+                cancel_aim_mode_safe();
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            with_app(|app| {
+                if let Some(ref mut aim) = app.aim_session {
+                    if aim.capture_hwnd == hwnd {
+                        aim.press_screen = None;
+                    }
+                }
+            });
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn finish_pet_drag(app: &mut AppState, idx: usize) {
+    let hwnd = app.pets[idx].hwnd;
+    let wa = query_work_area_for_hwnd(hwnd);
+    let pw = app.pets[idx].phys_w();
+    let ph = app.pets[idx].phys_h();
+    let dpi = app.pets[idx].dpi_scale;
+    let pet_cx = app.pets[idx].behavior.pos_x.round() as i32 + pw / 2;
+    let foot_y = app.pets[idx].behavior.pos_y.round() as i32 + ph;
+
+    let windows = surfaces::enumerate_app_windows(app.own_pid, wa, dpi);
+    let snap_up = (26.0 * dpi).round() as i32;
+    let snap_down = (22.0 * dpi).round() as i32;
+
+    if let Some(surf) =
+        surfaces::find_landing_surface(&windows, wa, pet_cx, foot_y - snap_up, foot_y + snap_down, dpi)
+    {
+        app.pets[idx].behavior.attach_perch(
+            surf.hwnd as isize,
+            surf.left,
+            surf.top,
+            surf.right,
+            pw,
+            ph,
+            dpi,
+        );
+    } else {
+        app.pets[idx].behavior.handle_drag_end(wa, pw, ph, dpi);
+    }
+
+    app.render_pet(idx);
+    app.pets[idx].move_window_only(true);
+    app.update_timer_cadence();
+}
+
+fn handle_menu_action(
+    app: &mut AppState,
+    idx: usize,
+    action: MenuAction,
+) -> Option<DeferredMenuAction> {
     match action {
+        MenuAction::SelectPack(pack) => {
+            if app.pets[idx].menu.active_pack != pack {
+                app.pets[idx].menu.active_pack = pack;
+                app.pets[idx].menu.hovered = None;
+                app.render_pet(idx);
+            }
+            None
+        }
         MenuAction::SelectCharacter(ch_id) => {
             let slot = app.pets[idx].slot;
             app.prefs.set_character_for_slot(slot, ch_id);
@@ -898,6 +1395,19 @@ fn handle_menu_action(app: &mut AppState, idx: usize, action: MenuAction) -> Opt
             app.prune_unused_assets();
             app.update_timer_cadence();
             None
+        }
+        MenuAction::OpenToys => {
+            app.pets[idx].menu.view = MenuView::Toys;
+            app.pets[idx].menu.hovered = None;
+            app.render_pet(idx);
+            None
+        }
+        MenuAction::SelectToy(kind) => {
+            app.pets[idx].menu.close();
+            app.pets[idx].behavior.set_menu_open(false);
+            app.render_pet(idx);
+            app.update_timer_cadence();
+            Some(DeferredMenuAction::StartAimToy(kind, Some(idx)))
         }
         MenuAction::OpenSettings => {
             app.autostart_enabled = autostart::is_enabled();
@@ -912,7 +1422,7 @@ fn handle_menu_action(app: &mut AppState, idx: usize, action: MenuAction) -> Opt
             app.render_pet(idx);
             None
         }
-        MenuAction::SetPetCount(next_count) => Some(next_count),
+        MenuAction::SetPetCount(next_count) => Some(DeferredMenuAction::SetPetCount(next_count)),
         MenuAction::SetPetSize(next_size) => {
             app.apply_pet_size(next_size);
             None
@@ -1012,6 +1522,9 @@ fn handle_tray_command(owner_hwnd: HWND, cmd: TrayCommand) {
         }
         TrayCommand::ResetPositions => {
             reset_positions_safe();
+        }
+        TrayCommand::StartAimToy(kind) => {
+            start_aim_mode_safe(kind, None);
         }
         TrayCommand::SetPetCount(count) => {
             set_pets_visible_safe(true);
@@ -1116,7 +1629,7 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             let lx_phys = get_x_lparam(lparam);
             let ly_phys = get_y_lparam(lparam);
-            let deferred_count = with_app(|app| {
+            let deferred = with_app(|app| {
                 let Some(idx) = app.pet_index_by_hwnd(hwnd) else {
                     return None;
                 };
@@ -1152,8 +1665,13 @@ unsafe extern "system" fn wnd_proc(
             })
             .flatten();
 
-            if let Some(next_count) = deferred_count {
-                apply_pet_count_safe(next_count);
+            if let Some(action) = deferred {
+                match action {
+                    DeferredMenuAction::SetPetCount(next_count) => apply_pet_count_safe(next_count),
+                    DeferredMenuAction::StartAimToy(kind, req_idx) => {
+                        start_aim_mode_safe(kind, req_idx)
+                    }
+                }
             }
             0
         }
@@ -1249,13 +1767,7 @@ unsafe extern "system" fn wnd_proc(
                 app.pets[idx].is_dragging = false;
 
                 if was_dragging {
-                    let wa = query_work_area_for_hwnd(hwnd);
-                    let pw = app.pets[idx].phys_w();
-                    let ph = app.pets[idx].phys_h();
-                    let dpi = app.pets[idx].dpi_scale;
-                    app.pets[idx].behavior.handle_drag_end(wa, pw, ph, dpi);
-                    app.render_pet(idx);
-                    app.update_timer_cadence();
+                    finish_pet_drag(app, idx);
                     return;
                 }
 
@@ -1291,13 +1803,7 @@ unsafe extern "system" fn wnd_proc(
                 if app.pets[idx].is_dragging {
                     app.pets[idx].is_dragging = false;
                     app.pets[idx].pending_press = None;
-                    let wa = query_work_area_for_hwnd(hwnd);
-                    let pw = app.pets[idx].phys_w();
-                    let ph = app.pets[idx].phys_h();
-                    let dpi = app.pets[idx].dpi_scale;
-                    app.pets[idx].behavior.handle_drag_end(wa, pw, ph, dpi);
-                    app.render_pet(idx);
-                    app.update_timer_cadence();
+                    finish_pet_drag(app, idx);
                 }
             });
             0
@@ -1346,7 +1852,8 @@ unsafe extern "system" fn wnd_proc(
                     MenuSide::Right
                 };
 
-                app.pets[idx].menu.open_on(side);
+                let initial_pack = app.pets[idx].behavior.character.pack();
+                app.pets[idx].menu.open_on(side, initial_pack);
                 app.pets[idx].behavior.set_menu_open(true);
                 app.render_pet(idx);
                 app.update_timer_cadence();
@@ -1416,6 +1923,7 @@ unsafe extern "system" fn wnd_proc(
             .unwrap_or(false);
 
             if is_primary {
+                cancel_aim_mode_safe();
                 // Close companion windows first, then primary window
                 let others: Vec<HWND> = with_app(|app| {
                     let list: Vec<HWND> = app
@@ -1442,6 +1950,7 @@ unsafe extern "system" fn wnd_proc(
                     app.pets.remove(idx);
                     if was_primary {
                         KillTimer(hwnd, TICK_TIMER_ID);
+                        app.active_toy = None;
                         if let Some(mut tray) = app.tray.take() {
                             tray.remove();
                         }
@@ -1533,6 +2042,7 @@ pub fn run() {
             }
             return;
         }
+        toy::register_toy_window_classes(hinstance, Some(aim_wnd_proc));
 
         let taskbar_msg_wide = to_wide("TaskbarCreated");
         let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_wide.as_ptr());

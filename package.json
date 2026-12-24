@@ -1,7 +1,7 @@
 {
   "name": "perepet",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Perepet — Cozy, ultra-lightweight pixel-art desktop pets for Windows",
   "scripts": {
     "dev": "cargo run --manifest-path src-tauri/Cargo.toml",
@@ -10,6 +10,7 @@
     "release": "node scripts/build-release.mjs",
     "sprites:bear": "node scripts/generate-bear-sprites.mjs",
     "sprites:extra": "node scripts/generate-extra-pets.mjs",
-    "sprites:more": "node scripts/generate-more-pets.mjs"
+    "sprites:more": "node scripts/generate-more-pets.mjs",
+    "sprites:food": "node scripts/generate-food-pets.mjs"
   }
 }

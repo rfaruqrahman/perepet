@@ -9,22 +9,99 @@ pub const STAGE_HEIGHT: i32 = 164;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+pub enum PetPack {
+    Animals,
+    Food,
+}
+
+impl PetPack {
+    pub const ALL: [PetPack; 2] = [PetPack::Animals, PetPack::Food];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PetPack::Animals => "ANIMAL",
+            PetPack::Food => "FOOD",
+        }
+    }
+
+    pub fn characters(self) -> &'static [CharacterId; 6] {
+        match self {
+            PetPack::Animals => &ANIMAL_CHARACTERS,
+            PetPack::Food => &FOOD_CHARACTERS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum CharacterId {
+    // Pack 1: Animals
     Bear,
     OrangeCat,
     Caterpillar,
     Turtle,
     Snail,
     Hedgehog,
+    // Pack 2: Food
+    Bread,
+    Milk,
+    #[serde(alias = "ginger", alias = "meat")]
+    Egg,
+    Veggie,
+    Potato,
+    Fruit,
 }
 
-pub const CHARACTER_ORDER: [CharacterId; 6] = [
+impl CharacterId {
+    pub fn pack(self) -> PetPack {
+        match self {
+            CharacterId::Bear
+            | CharacterId::OrangeCat
+            | CharacterId::Caterpillar
+            | CharacterId::Turtle
+            | CharacterId::Snail
+            | CharacterId::Hedgehog => PetPack::Animals,
+            CharacterId::Bread
+            | CharacterId::Milk
+            | CharacterId::Egg
+            | CharacterId::Veggie
+            | CharacterId::Potato
+            | CharacterId::Fruit => PetPack::Food,
+        }
+    }
+}
+
+pub const ANIMAL_CHARACTERS: [CharacterId; 6] = [
     CharacterId::Bear,
     CharacterId::OrangeCat,
     CharacterId::Caterpillar,
     CharacterId::Turtle,
     CharacterId::Snail,
     CharacterId::Hedgehog,
+];
+
+pub const FOOD_CHARACTERS: [CharacterId; 6] = [
+    CharacterId::Bread,
+    CharacterId::Milk,
+    CharacterId::Egg,
+    CharacterId::Veggie,
+    CharacterId::Potato,
+    CharacterId::Fruit,
+];
+
+pub const CHARACTER_ORDER: [CharacterId; 12] = [
+    CharacterId::Bear,
+    CharacterId::OrangeCat,
+    CharacterId::Caterpillar,
+    CharacterId::Turtle,
+    CharacterId::Snail,
+    CharacterId::Hedgehog,
+    CharacterId::Bread,
+    CharacterId::Milk,
+    CharacterId::Egg,
+    CharacterId::Veggie,
+    CharacterId::Potato,
+    CharacterId::Fruit,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -113,33 +190,29 @@ struct ClipSpec {
     overlay_fps: f64,
 }
 
-/// Manages embedded PNG assets with lazy per-character decoding so RAM stays ultra-low.
+/// Manages embedded PNG assets across all packs with lazy per-character decoding so RAM stays ultra-low.
 pub struct AssetBank {
-    masters: [RgbaImage; 6],
+    masters: [RgbaImage; 12],
     loaded: HashMap<CharacterId, CharacterSprites>,
 }
 
 impl AssetBank {
     pub fn new() -> Self {
         let masters = [
-            decode_png(include_bytes!(
-                "../../../src/assets/bears/master/little-bear-master.png"
-            )),
-            decode_png(include_bytes!(
-                "../../../src/assets/cats/master/orange-cat-master.png"
-            )),
-            decode_png(include_bytes!(
-                "../../../src/assets/caterpillars/master/caterpillar-master.png"
-            )),
-            decode_png(include_bytes!(
-                "../../../src/assets/turtles/master/turtle-master.png"
-            )),
-            decode_png(include_bytes!(
-                "../../../src/assets/snails/master/snail-master.png"
-            )),
-            decode_png(include_bytes!(
-                "../../../src/assets/hedgehogs/master/hedgehog-master.png"
-            )),
+            // Animals Pack
+            decode_png(include_bytes!("../../../src/assets/bears/master/little-bear-master.png")),
+            decode_png(include_bytes!("../../../src/assets/cats/master/orange-cat-master.png")),
+            decode_png(include_bytes!("../../../src/assets/caterpillars/master/caterpillar-master.png")),
+            decode_png(include_bytes!("../../../src/assets/turtles/master/turtle-master.png")),
+            decode_png(include_bytes!("../../../src/assets/snails/master/snail-master.png")),
+            decode_png(include_bytes!("../../../src/assets/hedgehogs/master/hedgehog-master.png")),
+            // Food Pack
+            decode_png(include_bytes!("../../../src/assets/food/bread/master/bread-master.png")),
+            decode_png(include_bytes!("../../../src/assets/food/milk/master/milk-master.png")),
+            decode_png(include_bytes!("../../../src/assets/food/egg/master/egg-master.png")),
+            decode_png(include_bytes!("../../../src/assets/food/veggie/master/veggie-master.png")),
+            decode_png(include_bytes!("../../../src/assets/food/potato/master/potato-master.png")),
+            decode_png(include_bytes!("../../../src/assets/food/fruit/master/fruit-master.png")),
         ];
 
         Self {
@@ -170,7 +243,9 @@ fn decode_png(bytes: &[u8]) -> RgbaImage {
         .output_buffer_size()
         .expect("embedded PNG buffer size unknown");
     let mut raw = vec![0u8; buf_size];
-    let info = reader.next_frame(&mut raw).expect("embedded PNG frame decode failed");
+    let info = reader
+        .next_frame(&mut raw)
+        .expect("embedded PNG frame decode failed");
     let w = info.width as usize;
     let h = info.height as usize;
     let slice = &raw[..info.buffer_size()];
@@ -248,68 +323,37 @@ fn decode_clip(spec: ClipSpec) -> SpriteClip {
     }
 }
 
+macro_rules! standard_clips {
+    ($base:literal, $idle_fps:expr, $walk_fps:expr, $sit_fps:expr, $happy_fps:expr, $drag_fps:expr) => {
+        [
+            ClipSpec { bytes: include_bytes!(concat!("../../../src/assets/", $base, "/idle/idle-sheet.png")), frame_count: 6, fps: $idle_fps, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
+            ClipSpec { bytes: include_bytes!(concat!("../../../src/assets/", $base, "/walk/walk-sheet.png")), frame_count: 6, fps: $walk_fps, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
+            ClipSpec { bytes: include_bytes!(concat!("../../../src/assets/", $base, "/sit/sit-sheet.png")), frame_count: 6, fps: $sit_fps, loop_clip: true, loop_start_frame: 2, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
+            ClipSpec { bytes: include_bytes!(concat!("../../../src/assets/", $base, "/sleep/sleep-sheet.png")), frame_count: 6, fps: 3.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: Some(include_bytes!(concat!("../../../src/assets/", $base, "/sleep/zzz-overlay.png"))), overlay_frames: 3, overlay_fps: 2.5 },
+            ClipSpec { bytes: include_bytes!(concat!("../../../src/assets/", $base, "/jump/jump-sheet.png")), frame_count: 6, fps: 10.0, loop_clip: false, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
+            ClipSpec { bytes: include_bytes!(concat!("../../../src/assets/", $base, "/happy/happy-sheet.png")), frame_count: 6, fps: $happy_fps, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
+            ClipSpec { bytes: include_bytes!(concat!("../../../src/assets/", $base, "/drag/drag-sheet.png")), frame_count: 4, fps: $drag_fps, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
+            ClipSpec { bytes: include_bytes!(concat!("../../../src/assets/", $base, "/fall/fall-sheet.png")), frame_count: 2, fps: 10.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
+        ]
+    };
+}
+
 fn load_character(id: CharacterId) -> CharacterSprites {
     let specs = match id {
-        CharacterId::Bear => [
-            ClipSpec { bytes: include_bytes!("../../../src/assets/bears/idle/idle-sheet.png"), frame_count: 6, fps: 4.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/bears/walk/walk-sheet.png"), frame_count: 6, fps: 8.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/bears/sit/sit-sheet.png"), frame_count: 6, fps: 4.5, loop_clip: true, loop_start_frame: 2, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/bears/sleep/sleep-sheet.png"), frame_count: 6, fps: 3.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: Some(include_bytes!("../../../src/assets/bears/sleep/zzz-overlay.png")), overlay_frames: 3, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/bears/jump/jump-sheet.png"), frame_count: 6, fps: 10.0, loop_clip: false, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/bears/happy/happy-sheet.png"), frame_count: 6, fps: 7.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/bears/drag/drag-sheet.png"), frame_count: 4, fps: 7.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/bears/fall/fall-sheet.png"), frame_count: 2, fps: 10.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-        ],
-        CharacterId::OrangeCat => [
-            ClipSpec { bytes: include_bytes!("../../../src/assets/cats/idle/idle-sheet.png"), frame_count: 6, fps: 4.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/cats/walk/walk-sheet.png"), frame_count: 6, fps: 8.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/cats/sit/sit-sheet.png"), frame_count: 6, fps: 4.5, loop_clip: true, loop_start_frame: 2, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/cats/sleep/sleep-sheet.png"), frame_count: 6, fps: 3.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: Some(include_bytes!("../../../src/assets/cats/sleep/zzz-overlay.png")), overlay_frames: 3, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/cats/jump/jump-sheet.png"), frame_count: 6, fps: 10.0, loop_clip: false, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/cats/happy/happy-sheet.png"), frame_count: 6, fps: 7.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/cats/drag/drag-sheet.png"), frame_count: 4, fps: 7.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/cats/fall/fall-sheet.png"), frame_count: 2, fps: 10.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-        ],
-        CharacterId::Caterpillar => [
-            ClipSpec { bytes: include_bytes!("../../../src/assets/caterpillars/idle/idle-sheet.png"), frame_count: 6, fps: 4.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/caterpillars/walk/walk-sheet.png"), frame_count: 6, fps: 8.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/caterpillars/sit/sit-sheet.png"), frame_count: 6, fps: 4.5, loop_clip: true, loop_start_frame: 2, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/caterpillars/sleep/sleep-sheet.png"), frame_count: 6, fps: 3.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: Some(include_bytes!("../../../src/assets/caterpillars/sleep/zzz-overlay.png")), overlay_frames: 3, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/caterpillars/jump/jump-sheet.png"), frame_count: 6, fps: 10.0, loop_clip: false, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/caterpillars/happy/happy-sheet.png"), frame_count: 6, fps: 7.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/caterpillars/drag/drag-sheet.png"), frame_count: 4, fps: 7.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/caterpillars/fall/fall-sheet.png"), frame_count: 2, fps: 10.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-        ],
-        CharacterId::Turtle => [
-            ClipSpec { bytes: include_bytes!("../../../src/assets/turtles/idle/idle-sheet.png"), frame_count: 6, fps: 4.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/turtles/walk/walk-sheet.png"), frame_count: 6, fps: 7.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/turtles/sit/sit-sheet.png"), frame_count: 6, fps: 4.0, loop_clip: true, loop_start_frame: 2, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/turtles/sleep/sleep-sheet.png"), frame_count: 6, fps: 3.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: Some(include_bytes!("../../../src/assets/turtles/sleep/zzz-overlay.png")), overlay_frames: 3, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/turtles/jump/jump-sheet.png"), frame_count: 6, fps: 10.0, loop_clip: false, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/turtles/happy/happy-sheet.png"), frame_count: 6, fps: 7.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/turtles/drag/drag-sheet.png"), frame_count: 4, fps: 7.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/turtles/fall/fall-sheet.png"), frame_count: 2, fps: 10.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-        ],
-        CharacterId::Snail => [
-            ClipSpec { bytes: include_bytes!("../../../src/assets/snails/idle/idle-sheet.png"), frame_count: 6, fps: 4.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/snails/walk/walk-sheet.png"), frame_count: 6, fps: 7.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/snails/sit/sit-sheet.png"), frame_count: 6, fps: 4.0, loop_clip: true, loop_start_frame: 2, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/snails/sleep/sleep-sheet.png"), frame_count: 6, fps: 3.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: Some(include_bytes!("../../../src/assets/snails/sleep/zzz-overlay.png")), overlay_frames: 3, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/snails/jump/jump-sheet.png"), frame_count: 6, fps: 10.0, loop_clip: false, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/snails/happy/happy-sheet.png"), frame_count: 6, fps: 7.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/snails/drag/drag-sheet.png"), frame_count: 4, fps: 7.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/snails/fall/fall-sheet.png"), frame_count: 2, fps: 10.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-        ],
-        CharacterId::Hedgehog => [
-            ClipSpec { bytes: include_bytes!("../../../src/assets/hedgehogs/idle/idle-sheet.png"), frame_count: 6, fps: 4.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/hedgehogs/walk/walk-sheet.png"), frame_count: 6, fps: 8.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/hedgehogs/sit/sit-sheet.png"), frame_count: 6, fps: 4.5, loop_clip: true, loop_start_frame: 2, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/hedgehogs/sleep/sleep-sheet.png"), frame_count: 6, fps: 3.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: Some(include_bytes!("../../../src/assets/hedgehogs/sleep/zzz-overlay.png")), overlay_frames: 3, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/hedgehogs/jump/jump-sheet.png"), frame_count: 6, fps: 10.0, loop_clip: false, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/hedgehogs/happy/happy-sheet.png"), frame_count: 6, fps: 7.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/hedgehogs/drag/drag-sheet.png"), frame_count: 4, fps: 7.5, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-            ClipSpec { bytes: include_bytes!("../../../src/assets/hedgehogs/fall/fall-sheet.png"), frame_count: 2, fps: 10.0, loop_clip: true, loop_start_frame: 0, overlay_bytes: None, overlay_frames: 0, overlay_fps: 2.5 },
-        ],
+        // Pack 1: Animals
+        CharacterId::Bear => standard_clips!("bears", 4.0, 8.0, 4.5, 7.0, 7.0),
+        CharacterId::OrangeCat => standard_clips!("cats", 4.5, 8.5, 4.5, 7.5, 7.0),
+        CharacterId::Caterpillar => standard_clips!("caterpillars", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Turtle => standard_clips!("turtles", 4.0, 7.0, 4.0, 7.0, 7.5),
+        CharacterId::Snail => standard_clips!("snails", 4.0, 7.0, 4.0, 7.0, 7.0),
+        CharacterId::Hedgehog => standard_clips!("hedgehogs", 4.5, 8.5, 4.5, 7.5, 7.5),
+        // Pack 2: Food
+        CharacterId::Bread => standard_clips!("food/bread", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Milk => standard_clips!("food/milk", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Egg => standard_clips!("food/egg", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Veggie => standard_clips!("food/veggie", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Potato => standard_clips!("food/potato", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Fruit => standard_clips!("food/fruit", 4.5, 8.0, 4.5, 7.5, 7.5),
     };
 
     CharacterSprites {

@@ -1,0 +1,138 @@
+name: Build & Release (Windows + macOS)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Ensure NSIS is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and
+              -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y
+          }
+
+      - name: Build Windows portable EXE & NSIS installer
+        shell: pwsh
+        run: npm run release
+
+      - name: Upload Windows release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: |
+            release/perepet.exe
+            release/Perepet-Setup-*-x64.exe
+
+  build-macos:
+    name: Build macOS (Universal Apple Silicon + Intel)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Setup Rust stable (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Build Apple Silicon & Intel binaries + merge Universal binary
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml --target aarch64-apple-darwin
+          cargo build --release --manifest-path src-tauri/Cargo.toml --target x86_64-apple-darwin
+          mkdir -p src-tauri/target/universal
+          lipo -create \
+            src-tauri/target/aarch64-apple-darwin/release/perepet \
+            src-tauri/target/x86_64-apple-darwin/release/perepet \
+            -output src-tauri/target/universal/perepet
+          chmod +x src-tauri/target/universal/perepet
+          file src-tauri/target/universal/perepet
+
+      - name: Bundle Perepet.app & Perepet-universal.dmg
+        run: bash scripts/package-macos.sh src-tauri/target/universal/perepet
+
+      - name: Upload macOS release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-assets
+          path: |
+            release/Perepet-*-universal.dmg
+            release/perepet-macos-universal
+
+  publish-release:
+    name: Publish GitHub Release (Windows + macOS)
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-assets
+          path: dist-release
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: macos-assets
+          path: dist-release
+
+      - name: Generate unified multi-platform latest.json
+        run: node scripts/merge-manifest.mjs dist-release "${{ github.repository }}" "${{ github.ref_name }}"
+
+      - name: Create / Update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist-release/perepet.exe
+            dist-release/Perepet-Setup-*-x64.exe
+            dist-release/Perepet-*-universal.dmg
+            dist-release/perepet-macos-universal
+            dist-release/latest.json

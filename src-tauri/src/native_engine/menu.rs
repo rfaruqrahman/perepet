@@ -1,6 +1,9 @@
-use super::assets::{AssetBank, CharacterId, PetSize, CHARACTER_ORDER, STAGE_HEIGHT, STAGE_WIDTH};
+use super::assets::{AssetBank, CharacterId, PetPack, PetSize, STAGE_HEIGHT, STAGE_WIDTH};
 use super::canvas::PremulBgraCanvas;
-use super::font::{draw_back_arrow, draw_gear_icon, draw_text_logical, measure_text_logical};
+use super::font::{
+    draw_back_arrow, draw_gear_icon, draw_text_logical, draw_treat_icon, measure_text_logical,
+};
+use super::toy_art::{draw_toy_art, ToyKind};
 use super::updater::UpdateState;
 
 const COL_BG: (u8, u8, u8) = (0xFF, 0xF6, 0xE5);
@@ -29,18 +32,63 @@ pub enum MenuSide {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuView {
     Pets,
+    Toys,
     Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
+    SelectPack(PetPack),
     SelectCharacter(CharacterId),
+    OpenToys,
+    SelectToy(ToyKind),
     OpenSettings,
     BackToPets,
     SetPetCount(u8),
     SetPetSize(PetSize),
     ToggleAutostart,
     CheckOrApplyUpdate,
+}
+
+impl MenuAction {
+    pub fn tooltip(self, update_state: &UpdateState) -> &'static str {
+        match self {
+            MenuAction::SelectPack(PetPack::Animals) => "ANIMAL PACK",
+            MenuAction::SelectPack(PetPack::Food) => "FOOD PACK",
+            MenuAction::SelectCharacter(id) => match id {
+                CharacterId::Bear => "BEAR",
+                CharacterId::OrangeCat => "ORANGE CAT",
+                CharacterId::Caterpillar => "CATERPILLAR",
+                CharacterId::Turtle => "TURTLE",
+                CharacterId::Snail => "SNAIL",
+                CharacterId::Hedgehog => "HEDGEHOG",
+                CharacterId::Bread => "BREAD",
+                CharacterId::Milk => "MILK CARTON",
+                CharacterId::Egg => "EGG",
+                CharacterId::Veggie => "BROCCOLI",
+                CharacterId::Potato => "POTATO",
+                CharacterId::Fruit => "STRAWBERRY",
+            },
+            MenuAction::OpenToys => "SNACK / TOY",
+            MenuAction::SelectToy(kind) => kind.label(),
+            MenuAction::OpenSettings => "SETTINGS",
+            MenuAction::BackToPets => "BACK",
+            MenuAction::SetPetCount(1) => "1 PET",
+            MenuAction::SetPetCount(2) => "2 PETS",
+            MenuAction::SetPetCount(_) => "3 PETS",
+            MenuAction::SetPetSize(PetSize::Small) => "SMALL SIZE",
+            MenuAction::SetPetSize(PetSize::Medium) => "MEDIUM SIZE",
+            MenuAction::SetPetSize(PetSize::Large) => "LARGE SIZE",
+            MenuAction::ToggleAutostart => "WINDOWS STARTUP",
+            MenuAction::CheckOrApplyUpdate => {
+                if update_state.available_version().is_some() {
+                    "INSTALL UPDATE"
+                } else {
+                    "CHECK UPDATE"
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +122,7 @@ pub struct PetMenuState {
     pub open: bool,
     pub side: MenuSide,
     pub view: MenuView,
+    pub active_pack: PetPack,
     pub hovered: Option<MenuAction>,
 }
 
@@ -83,16 +132,18 @@ impl Default for PetMenuState {
             open: false,
             side: MenuSide::Right,
             view: MenuView::Pets,
+            active_pack: PetPack::Animals,
             hovered: None,
         }
     }
 }
 
 impl PetMenuState {
-    pub fn open_on(&mut self, side: MenuSide) {
+    pub fn open_on(&mut self, side: MenuSide, initial_pack: PetPack) {
         self.open = true;
         self.side = side;
         self.view = MenuView::Pets;
+        self.active_pack = initial_pack;
         self.hovered = None;
     }
 
@@ -119,19 +170,36 @@ impl PetMenuState {
         let inner_x = panel_x + BORDER + PAD;
         let inner_w = MENU_WIDTH - (BORDER + PAD) * 2.0; // 90.0
 
-        let mut items = Vec::with_capacity(8);
-        let mut dividers_y = Vec::with_capacity(2);
+        let mut items = Vec::with_capacity(10);
+        let mut dividers_y = Vec::with_capacity(3);
         let mut labels = Vec::with_capacity(3);
 
         match self.view {
             MenuView::Pets => {
-                // Height: border(4) + pad(8) + 2*28(56) + gridGap(3) + gap(4) + div(2) + gap(4) + btn(22) = 103
-                let panel_h = 103.0;
+                // Height: border(4) + pad(8) + packTabs(17) + gap(3) + 2*28+3(59) + gap(4) + div(2) + gap(4) + bottomRow(22) = 123
+                let panel_h = 123.0;
                 let panel_y = STAGE_HEIGHT as f64 - MENU_BOTTOM_MARGIN - panel_h;
                 let mut cur_y = panel_y + BORDER + PAD;
 
-                // 3x2 icon-only pet grid
-                for (i, &ch_id) in CHARACTER_ORDER.iter().enumerate() {
+                // Top Pet Pack tabs: [ANIMAL] [FOOD]
+                let tab_gap = 3.0;
+                let tab_w = (inner_w - tab_gap) * 0.5;
+                for (i, pack) in PetPack::ALL.into_iter().enumerate() {
+                    items.push(MenuItemHit {
+                        rect: LogicalRect {
+                            x: inner_x + i as f64 * (tab_w + tab_gap),
+                            y: cur_y,
+                            w: tab_w,
+                            h: 17.0,
+                        },
+                        action: MenuAction::SelectPack(pack),
+                    });
+                }
+                cur_y += 17.0 + 3.0;
+
+                // 3x2 icon-only pet grid for the active pack
+                let chars = self.active_pack.characters();
+                for (i, &ch_id) in chars.iter().enumerate() {
                     let col = (i % 3) as f64;
                     let row = (i / 3) as f64;
                     let bx = inner_x + col * (28.0 + 3.0);
@@ -151,15 +219,24 @@ impl PetMenuState {
                 dividers_y.push(cur_y);
                 cur_y += DIVIDER_H + GAP;
 
-                // Full-width Setting button
+                // Bottom row: [⚙ SET] (63px) + [Donut -> Open Snack/Toy Picker] (24px)
                 items.push(MenuItemHit {
                     rect: LogicalRect {
                         x: inner_x,
                         y: cur_y,
-                        w: inner_w,
+                        w: 63.0,
                         h: 22.0,
                     },
                     action: MenuAction::OpenSettings,
+                });
+                items.push(MenuItemHit {
+                    rect: LogicalRect {
+                        x: inner_x + 66.0,
+                        y: cur_y,
+                        w: 24.0,
+                        h: 22.0,
+                    },
+                    action: MenuAction::OpenToys,
                 });
 
                 MenuLayout {
@@ -174,10 +251,61 @@ impl PetMenuState {
                     labels,
                 }
             }
+            MenuView::Toys => {
+                // Snack & Toy picker: [<-] THROW header + 3x2 icon-only snack/toy boxes!
+                // Height: border(4) + pad(8) + header(17) + gap(4) + div(2) + gap(4) + 2*28+3(59) = 98
+                let panel_h = 98.0;
+                let panel_y = STAGE_HEIGHT as f64 - MENU_BOTTOM_MARGIN - panel_h;
+                let mut cur_y = panel_y + BORDER + PAD;
+
+                items.push(MenuItemHit {
+                    rect: LogicalRect {
+                        x: inner_x,
+                        y: cur_y,
+                        w: 20.0,
+                        h: 17.0,
+                    },
+                    action: MenuAction::BackToPets,
+                });
+                labels.push((inner_x + 26.0, cur_y + 5.0, "THROW", COL_BORDER));
+
+                cur_y += 17.0 + GAP;
+                dividers_y.push(cur_y);
+                cur_y += DIVIDER_H + GAP;
+
+                // Row 1: Snacks (Donut, Cookie, Apple) | Row 2: Toys (Ball, Yarn, Star)
+                for (i, &toy_kind) in ToyKind::ALL.iter().enumerate() {
+                    let col = (i % 3) as f64;
+                    let row = (i / 3) as f64;
+                    let bx = inner_x + col * (28.0 + 3.0);
+                    let by = cur_y + row * (28.0 + 3.0);
+                    items.push(MenuItemHit {
+                        rect: LogicalRect {
+                            x: bx,
+                            y: by,
+                            w: 28.0,
+                            h: 28.0,
+                        },
+                        action: MenuAction::SelectToy(toy_kind),
+                    });
+                }
+
+                MenuLayout {
+                    panel: LogicalRect {
+                        x: panel_x,
+                        y: panel_y,
+                        w: MENU_WIDTH,
+                        h: panel_h,
+                    },
+                    items,
+                    dividers_y,
+                    labels,
+                }
+            }
             MenuView::Settings => {
-                // Compact 142px card cleanly fitting Header + PET + SIZE + STARTUP + UPDATE inside 164px stage
+                // Compact 142px card cleanly fitting Header + PET + SIZE + STARTUP + UPDATE + top tooltip room
                 let panel_h = 142.0;
-                let panel_y = STAGE_HEIGHT as f64 - 10.0 - panel_h;
+                let panel_y = STAGE_HEIGHT as f64 - 4.0 - panel_h;
                 let mut cur_y = panel_y + BORDER + 3.0;
 
                 // Back button [<-] + SETTING title
@@ -326,18 +454,27 @@ impl PetMenuState {
             draw_text_logical(canvas, text, lx, ly, 1.0, color);
         }
 
+        let mut hovered_rect: Option<(LogicalRect, MenuAction)> = None;
+
         // Interactive buttons
         for item in &layout.items {
             let r = item.rect;
             let is_selected = match item.action {
+                MenuAction::SelectPack(pack) => pack == self.active_pack,
                 MenuAction::SelectCharacter(id) => id == active_char,
                 MenuAction::SetPetCount(c) => c == active_count,
                 MenuAction::SetPetSize(s) => s == active_size,
                 MenuAction::ToggleAutostart => autostart_enabled,
                 MenuAction::CheckOrApplyUpdate => update_state.available_version().is_some(),
-                MenuAction::OpenSettings | MenuAction::BackToPets => false,
+                MenuAction::OpenSettings
+                | MenuAction::BackToPets
+                | MenuAction::OpenToys
+                | MenuAction::SelectToy(_) => false,
             };
             let is_hovered = self.hovered == Some(item.action);
+            if is_hovered {
+                hovered_rect = Some((r, item.action));
+            }
 
             let bg = if is_selected {
                 COL_BTN_SELECTED
@@ -361,27 +498,51 @@ impl PetMenuState {
             }
 
             match item.action {
+                MenuAction::SelectPack(pack) => {
+                    let txt = pack.label();
+                    let (tw, th) = measure_text_logical(txt, 1.0);
+                    draw_text_logical(
+                        canvas,
+                        txt,
+                        r.x + (r.w - tw) * 0.5,
+                        r.y + (r.h - th) * 0.5,
+                        1.0,
+                        COL_BORDER,
+                    );
+                }
                 MenuAction::SelectCharacter(id) => {
                     let icon = assets.master_icon(id);
                     // Crisp 24x24 nearest-neighbor icon centered inside 28x28 button
                     canvas.blit_nearest_logical(icon, r.x + 2.0, r.y + 2.0, 24.0, 24.0, false);
                 }
+                MenuAction::OpenToys => {
+                    draw_treat_icon(
+                        canvas,
+                        r.x + (r.w - 9.0) * 0.5,
+                        r.y + (r.h - 9.0) * 0.5,
+                        1.0,
+                    );
+                }
+                MenuAction::SelectToy(kind) => {
+                    // Crisp 18x18 pixel snack/toy icon centered inside 28x28 button
+                    draw_toy_art(canvas, kind, r.x + 5.0, r.y + 5.0, 1.5);
+                }
                 MenuAction::OpenSettings => {
-                    let (tw, th) = measure_text_logical("SETTING", 1.0);
-                    let total_w = 10.0 + 5.0 + tw;
+                    let (tw, th) = measure_text_logical("SET", 1.0);
+                    let total_w = 10.0 + 4.0 + tw;
                     let sx = r.x + (r.w - total_w) * 0.5;
                     draw_gear_icon(canvas, sx, r.y + (r.h - 10.0) * 0.5, 1.0, COL_BORDER, bg);
                     draw_text_logical(
                         canvas,
-                        "SETTING",
-                        sx + 15.0,
+                        "SET",
+                        sx + 14.0,
                         r.y + (r.h - th) * 0.5,
                         1.0,
                         COL_BORDER,
                     );
                     // Gentle cozy notification dot when a newer version is ready!
                     if update_state.available_version().is_some() {
-                        canvas.fill_rect_logical(r.x + r.w - 8.0, r.y + 4.0, 4.0, 4.0, COL_BADGE);
+                        canvas.fill_rect_logical(r.x + r.w - 7.0, r.y + 4.0, 4.0, 4.0, COL_BADGE);
                     }
                 }
                 MenuAction::BackToPets => {
@@ -466,6 +627,35 @@ impl PetMenuState {
                     );
                 }
             }
+        }
+
+        // Render crisp dark-espresso hover tooltip pill cleanly above the menu card (never covering icons!)
+        if let Some((_r, action)) = hovered_rect {
+            let tip = action.tooltip(update_state);
+            let (tw, th) = measure_text_logical(tip, 1.0);
+            let tip_w = tw + 10.0;
+            let tip_h = th + 6.0; // 13.0 logical px
+            let panel_cx = p.x + p.w * 0.5;
+            let tip_x = (panel_cx - tip_w * 0.5).clamp(4.0, STAGE_WIDTH as f64 - tip_w - 4.0);
+            let tip_y = (p.y - tip_h - 4.0).max(2.0);
+
+            // Hard pixel drop shadow + espresso pill + warm gold inner rim
+            canvas.fill_rect_logical(tip_x + 1.0, tip_y + 1.0, tip_w, tip_h, (0x23, 0x13, 0x0C));
+            canvas.fill_rect_logical(tip_x, tip_y, tip_w, tip_h, COL_BORDER);
+            canvas.stroke_rect_logical(
+                tip_x + 1.0,
+                tip_y + 1.0,
+                tip_w - 2.0,
+                tip_h - 2.0,
+                1.0,
+                COL_BTN_SELECTED,
+            );
+            // Tiny downward pointer caret aimed cleanly at the top edge of the menu card
+            let caret_x = panel_cx.clamp(tip_x + 4.0, tip_x + tip_w - 5.0);
+            canvas.fill_rect_logical(caret_x - 2.0, tip_y + tip_h, 4.0, 1.0, COL_BORDER);
+            canvas.fill_rect_logical(caret_x - 1.0, tip_y + tip_h + 1.0, 2.0, 1.0, COL_BORDER);
+
+            draw_text_logical(canvas, tip, tip_x + 5.0, tip_y + 3.0, 1.0, COL_BG);
         }
     }
 }

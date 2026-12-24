@@ -3,11 +3,13 @@ use std::time::{Duration, Instant};
 use super::assets::{AnimationName, AssetBank, CharacterId, Direction};
 
 const WALK_SPEED_LOGICAL_PX: f64 = 48.0;
+const CHASE_SPEED_LOGICAL_PX: f64 = 92.0;
 const GRAVITY_LOGICAL_PX: f64 = 1550.0;
 const MAX_FALL_SPEED_LOGICAL_PX: f64 = 1100.0;
 const EDGE_PADDING_LOGICAL_PX: f64 = 16.0;
 const LANDING_DURATION_MS: u64 = 180;
 const PETTED_HAPPY_MS: u64 = 2400;
+const EMOTE_DURATION_MS: u64 = 2100;
 const TIRED_THRESHOLD: f64 = 32.0;
 
 #[derive(Debug, Clone, Copy)]
@@ -28,6 +30,7 @@ impl WorkArea {
 pub enum BehaviorState {
     Idle,
     Walking,
+    Chasing,
     Sitting,
     Sleeping,
     Jumping,
@@ -59,10 +62,21 @@ pub struct PetBehavior {
     pub pos_y: f64,
     walk_target_x: f64,
     fall_vel_y: f64,
+
+    // Window-perching state (sit & walk on top of Chrome / VSCode / Explorer!)
+    pub perch_hwnd: Option<isize>,
+    pub perch_bounds: Option<(i32, i32)>,
+    pub perch_last_origin: Option<(i32, i32)>,
+
+    // Social interaction emote & cooldown
+    pub heart_emote_start: Option<Instant>,
+    pub heart_emote_until: Option<Instant>,
+    pub social_cooldown_until: Instant,
 }
 
 impl PetBehavior {
     pub fn new(character: CharacterId, direction: Direction, x: i32, y: i32) -> Self {
+        let now = Instant::now();
         let initial_idle_ms = rand_range_u64(1400, 2600);
         Self {
             character,
@@ -77,24 +91,179 @@ impl PetBehavior {
             overlay_accum_sec: 0.0,
             custom_fps: None,
             anim_finished: false,
-            state_until: Some(Instant::now() + Duration::from_millis(initial_idle_ms)),
+            state_until: Some(now + Duration::from_millis(initial_idle_ms)),
             pos_x: x as f64,
             pos_y: y as f64,
             walk_target_x: x as f64,
             fall_vel_y: 0.0,
+            perch_hwnd: None,
+            perch_bounds: None,
+            perch_last_origin: None,
+            heart_emote_start: None,
+            heart_emote_until: None,
+            social_cooldown_until: now + Duration::from_secs(3),
         }
     }
 
     pub fn is_high_frequency(&self) -> bool {
         matches!(
             self.state,
-            BehaviorState::Walking | BehaviorState::Falling | BehaviorState::Dragging
-        )
+            BehaviorState::Walking
+                | BehaviorState::Chasing
+                | BehaviorState::Falling
+                | BehaviorState::Dragging
+        ) || self.heart_emote_until.is_some()
+    }
+
+    pub fn can_socialize(&self, now: Instant) -> bool {
+        !self.menu_paused
+            && now >= self.social_cooldown_until
+            && matches!(
+                self.state,
+                BehaviorState::Idle | BehaviorState::Walking | BehaviorState::Sitting
+            )
+    }
+
+    pub fn can_chase_surface(&self, toy_perch_hwnd: Option<isize>) -> bool {
+        !self.menu_paused
+            && self.perch_hwnd == toy_perch_hwnd
+            && !matches!(
+                self.state,
+                BehaviorState::Dragging | BehaviorState::Falling | BehaviorState::Landing
+            )
+    }
+
+    pub fn show_heart_emote(&mut self) {
+        let now = Instant::now();
+        self.heart_emote_start = Some(now);
+        self.heart_emote_until = Some(now + Duration::from_millis(EMOTE_DURATION_MS));
+    }
+
+    /// Returns heart float progress `0.0..=1.0` if an active heart emote should be drawn.
+    pub fn heart_emote_progress(&self, now: Instant) -> Option<f64> {
+        let start = self.heart_emote_start?;
+        let until = self.heart_emote_until?;
+        if now >= until {
+            return None;
+        }
+        let total = until.duration_since(start).as_secs_f64().max(0.01);
+        let elapsed = now.duration_since(start).as_secs_f64();
+        Some((elapsed / total).clamp(0.0, 1.0))
+    }
+
+    pub fn trigger_social_greet(&mut self, face_dir: Direction, do_jump: bool) {
+        self.direction = face_dir;
+        self.show_heart_emote();
+        let cooldown = rand_range_u64(14_000, 22_000);
+        self.social_cooldown_until = Instant::now() + Duration::from_millis(cooldown);
+        if do_jump {
+            self.enter_jumping();
+        } else {
+            self.enter_happy(Some(2100));
+        }
+    }
+
+    pub fn set_chase_target(&mut self, target_win_x: f64) -> bool {
+        self.walk_target_x = target_win_x;
+        let next_dir = if target_win_x >= self.pos_x {
+            Direction::Right
+        } else {
+            Direction::Left
+        };
+        if self.state == BehaviorState::Chasing {
+            let changed = self.direction != next_dir;
+            self.direction = next_dir;
+            return changed;
+        }
+        self.direction = next_dir;
+        self.state = BehaviorState::Chasing;
+        self.state_until = None;
+        self.play_anim(AnimationName::Walk, 0, Some(11.5));
+        true
+    }
+
+    pub fn finish_chase_catch(&mut self, winner: bool) {
+        if winner {
+            self.energy = (self.energy + 20.0).min(100.0);
+            self.show_heart_emote();
+            self.enter_happy(Some(2500));
+        } else {
+            self.enter_jumping();
+        }
+    }
+
+    pub fn stop_chasing_to_idle(&mut self) {
+        if self.state == BehaviorState::Chasing {
+            self.enter_idle(None);
+        }
     }
 
     pub fn set_position(&mut self, x: i32, y: i32) {
         self.pos_x = x as f64;
         self.pos_y = y as f64;
+    }
+
+    pub fn clear_perch(&mut self) {
+        self.perch_hwnd = None;
+        self.perch_bounds = None;
+        self.perch_last_origin = None;
+    }
+
+    pub fn attach_perch(
+        &mut self,
+        hwnd_raw: isize,
+        left: i32,
+        top: i32,
+        right: i32,
+        win_w: i32,
+        win_h: i32,
+        dpi_scale: f64,
+    ) {
+        let inset = (10.0 * dpi_scale).round() as i32;
+        let min_x = (left + inset - win_w / 2) as f64;
+        let max_x = ((right - inset - win_w / 2) as f64).max(min_x);
+        self.pos_x = self.pos_x.clamp(min_x, max_x);
+        self.pos_y = (top - win_h) as f64;
+        self.perch_hwnd = Some(hwnd_raw);
+        self.perch_bounds = Some((left, right));
+        self.perch_last_origin = Some((left, top));
+        self.enter_landing();
+    }
+
+    pub fn detach_perch_and_fall(&mut self, dpi_scale: f64) {
+        self.clear_perch();
+        self.enter_falling(dpi_scale);
+    }
+
+    /// Rides along when the perched host window moves or resizes. Returns `true` if window position changed.
+    pub fn follow_perch_move(
+        &mut self,
+        surf_left: i32,
+        surf_top: i32,
+        surf_right: i32,
+        win_w: i32,
+        win_h: i32,
+        dpi_scale: f64,
+    ) -> bool {
+        let Some((prev_left, prev_top)) = self.perch_last_origin else {
+            return false;
+        };
+        let dx = surf_left - prev_left;
+        let dy = surf_top - prev_top;
+        self.perch_bounds = Some((surf_left, surf_right));
+        self.perch_last_origin = Some((surf_left, surf_top));
+
+        let inset = (10.0 * dpi_scale).round() as i32;
+        let min_x = (surf_left + inset - win_w / 2) as f64;
+        let max_x = ((surf_right - inset - win_w / 2) as f64).max(min_x);
+        let prev_x = self.pos_x.round() as i32;
+        let prev_y = self.pos_y.round() as i32;
+
+        self.pos_x = (self.pos_x + dx as f64).clamp(min_x, max_x);
+        self.pos_y = (surf_top - win_h) as f64;
+        self.walk_target_x = (self.walk_target_x + dx as f64).clamp(min_x, max_x);
+
+        dx != 0 || dy != 0 || self.pos_x.round() as i32 != prev_x || self.pos_y.round() as i32 != prev_y
     }
 
     pub fn start_drop_if_airborne(&mut self, wa: WorkArea, win_h: i32, dpi_scale: f64) -> bool {
@@ -107,12 +276,20 @@ impl PetBehavior {
     }
 
     pub fn handle_drag_start(&mut self) {
+        self.clear_perch();
         self.state = BehaviorState::Dragging;
         self.state_until = None;
         self.play_anim(AnimationName::Drag, 0, None);
     }
 
-    pub fn handle_drag_end(&mut self, wa: WorkArea, win_w: i32, win_h: i32, dpi_scale: f64) -> bool {
+    pub fn handle_drag_end(
+        &mut self,
+        wa: WorkArea,
+        win_w: i32,
+        win_h: i32,
+        dpi_scale: f64,
+    ) -> bool {
+        self.clear_perch();
         let max_x = (wa.right - win_w).max(wa.left) as f64;
         let floor_y = (wa.bottom - win_h).max(wa.top) as f64;
         self.pos_x = self.pos_x.clamp(wa.left as f64, max_x);
@@ -135,6 +312,7 @@ impl PetBehavior {
             return false;
         }
         self.energy = (self.energy + 6.0).min(100.0);
+        self.show_heart_emote();
         self.enter_happy(Some(PETTED_HAPPY_MS));
         true
     }
@@ -180,7 +358,7 @@ impl PetBehavior {
     }
 
     /// Advances animation playback and autonomous behavior.
-    /// Returns `(needs_redraw, needs_window_move)`.
+    /// Returns `(needs_redraw, needs_window_move, prev_foot_y_if_falling)`.
     pub fn tick(
         &mut self,
         now: Instant,
@@ -190,12 +368,24 @@ impl PetBehavior {
         win_w: i32,
         win_h: i32,
         dpi_scale: f64,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, Option<i32>) {
         let mut redraw = false;
         let mut moved = false;
+        let mut falling_prev_foot_y = None;
         let dt = dt_sec.clamp(0.0, 0.1);
 
-        // 1. Advance sprite animation frame strictly at the clip's own FPS (3.5..10 Hz)
+        // Heart emote float animation
+        if let Some(until) = self.heart_emote_until {
+            if now >= until {
+                self.heart_emote_start = None;
+                self.heart_emote_until = None;
+                redraw = true;
+            } else {
+                redraw = true;
+            }
+        }
+
+        // 1. Advance sprite animation frame strictly at the clip's own FPS (3.5..11.5 Hz)
         {
             let clip = assets.sprites(self.character).clip(self.anim);
             let fps = self.custom_fps.unwrap_or(clip.fps).max(0.5);
@@ -235,8 +425,13 @@ impl PetBehavior {
             }
         }
 
-        // 2. State machine updates & smooth taskbar movement / gravity drop
-        let floor_y = (wa.bottom - win_h).max(wa.top) as f64;
+        // 2. State machine updates & smooth movement / gravity drop
+        let floor_y = if let Some((_, top)) = self.perch_last_origin {
+            (top - win_h) as f64
+        } else {
+            (wa.bottom - win_h).max(wa.top) as f64
+        };
+
         match self.state {
             BehaviorState::Walking => {
                 let speed = WALK_SPEED_LOGICAL_PX * dpi_scale;
@@ -259,7 +454,24 @@ impl PetBehavior {
                     moved = true;
                 }
             }
+            BehaviorState::Chasing => {
+                let speed = CHASE_SPEED_LOGICAL_PX * dpi_scale;
+                let delta = speed * dt;
+                let remaining = self.walk_target_x - self.pos_x;
+                let prev_x = self.pos_x.round() as i32;
+
+                if remaining.abs() <= delta.max(2.0) {
+                    self.pos_x = self.walk_target_x;
+                } else {
+                    self.pos_x += remaining.signum() * delta;
+                }
+                self.pos_y = floor_y;
+                if self.pos_x.round() as i32 != prev_x {
+                    moved = true;
+                }
+            }
             BehaviorState::Falling => {
+                falling_prev_foot_y = Some(self.pos_y.round() as i32 + win_h);
                 let gravity = GRAVITY_LOGICAL_PX * dpi_scale;
                 let max_v = MAX_FALL_SPEED_LOGICAL_PX * dpi_scale;
                 let prev_y = self.pos_y.round() as i32;
@@ -320,7 +532,7 @@ impl PetBehavior {
             BehaviorState::Dragging => {}
         }
 
-        (redraw, moved)
+        (redraw, moved, falling_prev_foot_y)
     }
 
     fn play_anim(&mut self, anim: AnimationName, start_frame: usize, custom_fps: Option<f64>) {
@@ -387,9 +599,19 @@ impl PetBehavior {
     }
 
     fn enter_walking(&mut self, wa: WorkArea, win_w: i32, dpi_scale: f64) {
-        let pad = (EDGE_PADDING_LOGICAL_PX * dpi_scale).round();
-        let min_x = wa.left as f64 + pad;
-        let max_x = ((wa.right - win_w) as f64 - pad).max(min_x);
+        let (min_x, max_x) = if let Some((pl, pr)) = self.perch_bounds {
+            // Walk comfortably along the perched application's title bar!
+            let inset = (24.0 * dpi_scale).round();
+            let lo = (pl as f64 + inset) - (win_w as f64 * 0.5);
+            let hi = ((pr as f64 - inset) - (win_w as f64 * 0.5)).max(lo);
+            (lo, hi)
+        } else {
+            let pad = (EDGE_PADDING_LOGICAL_PX * dpi_scale).round();
+            let lo = wa.left as f64 + pad;
+            let hi = ((wa.right - win_w) as f64 - pad).max(lo);
+            (lo, hi)
+        };
+
         if max_x - min_x < 32.0 {
             self.enter_idle(None);
             return;
@@ -402,14 +624,15 @@ impl PetBehavior {
         };
         let room_left = self.pos_x - min_x;
         let room_right = max_x - self.pos_x;
-        let min_room = 90.0 * dpi_scale;
+        let min_room = 70.0 * dpi_scale;
         if dir == Direction::Left && room_left < min_room && room_right >= min_room {
             dir = Direction::Right;
         } else if dir == Direction::Right && room_right < min_room && room_left >= min_room {
             dir = Direction::Left;
         }
 
-        let dist_logical = 110.0 + fastrand::f64() * 250.0;
+        let max_step = if self.perch_bounds.is_some() { 180.0 } else { 360.0 };
+        let dist_logical = 85.0 + fastrand::f64() * (max_step - 85.0);
         let dist_phys = dist_logical * dpi_scale;
         let raw_target = if dir == Direction::Right {
             self.pos_x + dist_phys

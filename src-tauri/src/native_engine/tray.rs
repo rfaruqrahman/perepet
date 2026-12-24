@@ -14,6 +14,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::assets::PetSize;
+use super::toy::ToyKind;
 use super::updater::{UpdateState, CURRENT_VERSION};
 
 pub const WM_TRAY_ICON: u32 = WM_APP + 1;
@@ -21,6 +22,7 @@ const TRAY_UID: u32 = 1;
 
 const IDM_TOGGLE_VISIBLE: u32 = 1001;
 const IDM_RESET_POS: u32 = 1002;
+const IDM_TOY_BASE: u32 = 1050;
 const IDM_COUNT_1: u32 = 1011;
 const IDM_COUNT_2: u32 = 1012;
 const IDM_COUNT_3: u32 = 1013;
@@ -35,6 +37,7 @@ const IDM_QUIT: u32 = 1099;
 pub enum TrayCommand {
     ToggleVisible,
     ResetPositions,
+    StartAimToy(ToyKind),
     SetPetCount(u8),
     SetPetSize(PetSize),
     ToggleAutostart,
@@ -169,6 +172,20 @@ pub fn show_context_menu(
 
         let reset_label = to_wide("Reset Position");
         AppendMenuW(menu, MF_STRING, IDM_RESET_POS as usize, reset_label.as_ptr());
+
+        // Throw Snack / Toy submenu (pick item -> enters interactive desktop aim mode!)
+        let toy_menu = CreatePopupMenu();
+        if !toy_menu.is_null() {
+            for (idx, kind) in ToyKind::ALL.into_iter().enumerate() {
+                if idx == 3 {
+                    AppendMenuW(toy_menu, MF_SEPARATOR, 0, null_mut());
+                }
+                let w = to_wide(kind.tray_label());
+                AppendMenuW(toy_menu, MF_STRING, (IDM_TOY_BASE + idx as u32) as usize, w.as_ptr());
+            }
+            let sub_lbl = to_wide("Throw Snack / Toy");
+            AppendMenuW(menu, MF_POPUP, toy_menu as usize, sub_lbl.as_ptr());
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, null_mut());
 
         // Pet Count submenu
@@ -259,6 +276,9 @@ pub fn show_context_menu(
         match selected {
             IDM_TOGGLE_VISIBLE => Some(TrayCommand::ToggleVisible),
             IDM_RESET_POS => Some(TrayCommand::ResetPositions),
+            id if id >= IDM_TOY_BASE && id < IDM_TOY_BASE + ToyKind::ALL.len() as u32 => {
+                Some(TrayCommand::StartAimToy(ToyKind::ALL[(id - IDM_TOY_BASE) as usize]))
+            }
             IDM_COUNT_1 => Some(TrayCommand::SetPetCount(1)),
             IDM_COUNT_2 => Some(TrayCommand::SetPetCount(2)),
             IDM_COUNT_3 => Some(TrayCommand::SetPetCount(3)),
