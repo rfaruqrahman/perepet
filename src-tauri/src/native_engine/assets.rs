@@ -12,15 +12,51 @@ pub const STAGE_HEIGHT: i32 = 164;
 pub enum PetPack {
     Animals,
     Food,
+    Fantasy,
+    Cozy,
+    Mythic,
+    Ocean,
+    Element,
+    Space,
 }
 
 impl PetPack {
-    pub const ALL: [PetPack; 2] = [PetPack::Animals, PetPack::Food];
-
     pub fn label(self) -> &'static str {
         match self {
             PetPack::Animals => "ANIMAL",
             PetPack::Food => "FOOD",
+            PetPack::Fantasy => "FANTASY",
+            PetPack::Cozy => "COZY",
+            PetPack::Mythic => "MYTHIC",
+            PetPack::Ocean => "OCEAN",
+            PetPack::Element => "ELEMENT",
+            PetPack::Space => "SPACE",
+        }
+    }
+
+    pub fn prev(self) -> Self {
+        match self {
+            PetPack::Animals => PetPack::Space,
+            PetPack::Food => PetPack::Animals,
+            PetPack::Fantasy => PetPack::Food,
+            PetPack::Cozy => PetPack::Fantasy,
+            PetPack::Mythic => PetPack::Cozy,
+            PetPack::Ocean => PetPack::Mythic,
+            PetPack::Element => PetPack::Ocean,
+            PetPack::Space => PetPack::Element,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            PetPack::Animals => PetPack::Food,
+            PetPack::Food => PetPack::Fantasy,
+            PetPack::Fantasy => PetPack::Cozy,
+            PetPack::Cozy => PetPack::Mythic,
+            PetPack::Mythic => PetPack::Ocean,
+            PetPack::Ocean => PetPack::Element,
+            PetPack::Element => PetPack::Space,
+            PetPack::Space => PetPack::Animals,
         }
     }
 
@@ -28,6 +64,12 @@ impl PetPack {
         match self {
             PetPack::Animals => &ANIMAL_CHARACTERS,
             PetPack::Food => &FOOD_CHARACTERS,
+            PetPack::Fantasy => &FANTASY_CHARACTERS,
+            PetPack::Cozy => &COZY_CHARACTERS,
+            PetPack::Mythic => &MYTHIC_CHARACTERS,
+            PetPack::Ocean => &OCEAN_CHARACTERS,
+            PetPack::Element => &ELEMENT_CHARACTERS,
+            PetPack::Space => &SPACE_CHARACTERS,
         }
     }
 }
@@ -50,6 +92,48 @@ pub enum CharacterId {
     Veggie,
     Potato,
     Fruit,
+    // Pack 3: Fantasy
+    Slime,
+    Dino,
+    Ghost,
+    Mushroom,
+    Dragon,
+    Robot,
+    // Pack 4: Cozy
+    Capybara,
+    Frog,
+    Duck,
+    Shiba,
+    Axolotl,
+    Penguin,
+    // Pack 5: Mythic
+    Kitsune,
+    Phoenix,
+    Unicorn,
+    Yeti,
+    Kraken,
+    Pegasus,
+    // Pack 6: Ocean
+    Whale,
+    Octopus,
+    Shark,
+    Jellyfish,
+    Crab,
+    Seal,
+    // Pack 7: Element
+    Ember,
+    Droplet,
+    Sprout,
+    Spark,
+    Frost,
+    Nimbus,
+    // Pack 8: Space
+    Astronaut,
+    Alien,
+    Ufo,
+    Star,
+    Saturn,
+    Moon,
 }
 
 impl CharacterId {
@@ -67,6 +151,42 @@ impl CharacterId {
             | CharacterId::Veggie
             | CharacterId::Potato
             | CharacterId::Fruit => PetPack::Food,
+            CharacterId::Slime
+            | CharacterId::Dino
+            | CharacterId::Ghost
+            | CharacterId::Mushroom
+            | CharacterId::Dragon
+            | CharacterId::Robot => PetPack::Fantasy,
+            CharacterId::Capybara
+            | CharacterId::Frog
+            | CharacterId::Duck
+            | CharacterId::Shiba
+            | CharacterId::Axolotl
+            | CharacterId::Penguin => PetPack::Cozy,
+            CharacterId::Kitsune
+            | CharacterId::Phoenix
+            | CharacterId::Unicorn
+            | CharacterId::Yeti
+            | CharacterId::Kraken
+            | CharacterId::Pegasus => PetPack::Mythic,
+            CharacterId::Whale
+            | CharacterId::Octopus
+            | CharacterId::Shark
+            | CharacterId::Jellyfish
+            | CharacterId::Crab
+            | CharacterId::Seal => PetPack::Ocean,
+            CharacterId::Ember
+            | CharacterId::Droplet
+            | CharacterId::Sprout
+            | CharacterId::Spark
+            | CharacterId::Frost
+            | CharacterId::Nimbus => PetPack::Element,
+            CharacterId::Astronaut
+            | CharacterId::Alien
+            | CharacterId::Ufo
+            | CharacterId::Star
+            | CharacterId::Saturn
+            | CharacterId::Moon => PetPack::Space,
         }
     }
 }
@@ -89,7 +209,61 @@ pub const FOOD_CHARACTERS: [CharacterId; 6] = [
     CharacterId::Fruit,
 ];
 
-pub const CHARACTER_ORDER: [CharacterId; 12] = [
+pub const FANTASY_CHARACTERS: [CharacterId; 6] = [
+    CharacterId::Slime,
+    CharacterId::Dino,
+    CharacterId::Ghost,
+    CharacterId::Mushroom,
+    CharacterId::Dragon,
+    CharacterId::Robot,
+];
+
+pub const COZY_CHARACTERS: [CharacterId; 6] = [
+    CharacterId::Capybara,
+    CharacterId::Frog,
+    CharacterId::Duck,
+    CharacterId::Shiba,
+    CharacterId::Axolotl,
+    CharacterId::Penguin,
+];
+
+pub const MYTHIC_CHARACTERS: [CharacterId; 6] = [
+    CharacterId::Kitsune,
+    CharacterId::Phoenix,
+    CharacterId::Unicorn,
+    CharacterId::Yeti,
+    CharacterId::Kraken,
+    CharacterId::Pegasus,
+];
+
+pub const OCEAN_CHARACTERS: [CharacterId; 6] = [
+    CharacterId::Whale,
+    CharacterId::Octopus,
+    CharacterId::Shark,
+    CharacterId::Jellyfish,
+    CharacterId::Crab,
+    CharacterId::Seal,
+];
+
+pub const ELEMENT_CHARACTERS: [CharacterId; 6] = [
+    CharacterId::Ember,
+    CharacterId::Droplet,
+    CharacterId::Sprout,
+    CharacterId::Spark,
+    CharacterId::Frost,
+    CharacterId::Nimbus,
+];
+
+pub const SPACE_CHARACTERS: [CharacterId; 6] = [
+    CharacterId::Astronaut,
+    CharacterId::Alien,
+    CharacterId::Ufo,
+    CharacterId::Star,
+    CharacterId::Saturn,
+    CharacterId::Moon,
+];
+
+pub const CHARACTER_ORDER: [CharacterId; 48] = [
     CharacterId::Bear,
     CharacterId::OrangeCat,
     CharacterId::Caterpillar,
@@ -102,22 +276,65 @@ pub const CHARACTER_ORDER: [CharacterId; 12] = [
     CharacterId::Veggie,
     CharacterId::Potato,
     CharacterId::Fruit,
+    CharacterId::Slime,
+    CharacterId::Dino,
+    CharacterId::Ghost,
+    CharacterId::Mushroom,
+    CharacterId::Dragon,
+    CharacterId::Robot,
+    CharacterId::Capybara,
+    CharacterId::Frog,
+    CharacterId::Duck,
+    CharacterId::Shiba,
+    CharacterId::Axolotl,
+    CharacterId::Penguin,
+    CharacterId::Kitsune,
+    CharacterId::Phoenix,
+    CharacterId::Unicorn,
+    CharacterId::Yeti,
+    CharacterId::Kraken,
+    CharacterId::Pegasus,
+    CharacterId::Whale,
+    CharacterId::Octopus,
+    CharacterId::Shark,
+    CharacterId::Jellyfish,
+    CharacterId::Crab,
+    CharacterId::Seal,
+    CharacterId::Ember,
+    CharacterId::Droplet,
+    CharacterId::Sprout,
+    CharacterId::Spark,
+    CharacterId::Frost,
+    CharacterId::Nimbus,
+    CharacterId::Astronaut,
+    CharacterId::Alien,
+    CharacterId::Ufo,
+    CharacterId::Star,
+    CharacterId::Saturn,
+    CharacterId::Moon,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PetSize {
+    ExtraSmall,
     Small,
     Medium,
     Large,
 }
 
 impl PetSize {
-    pub const ALL: [PetSize; 3] = [PetSize::Small, PetSize::Medium, PetSize::Large];
+    pub const ALL: [PetSize; 4] = [
+        PetSize::ExtraSmall,
+        PetSize::Small,
+        PetSize::Medium,
+        PetSize::Large,
+    ];
 
-    /// Exact half-integer render scales matching our 2x-upscaled 32x32 art grid (3 / 4 / 5 px per art-px).
+    /// Exact half-integer render scales matching our 2x-upscaled 32x32 art grid (2 / 3 / 4 / 5 px per art-px).
     pub fn scale(self) -> f64 {
         match self {
+            PetSize::ExtraSmall => 1.0,
             PetSize::Small => 1.5,
             PetSize::Medium => 2.0,
             PetSize::Large => 2.5,
@@ -126,6 +343,7 @@ impl PetSize {
 
     pub fn short_label(self) -> &'static str {
         match self {
+            PetSize::ExtraSmall => "XS",
             PetSize::Small => "S",
             PetSize::Medium => "M",
             PetSize::Large => "L",
@@ -192,7 +410,7 @@ struct ClipSpec {
 
 /// Manages embedded PNG assets across all packs with lazy per-character decoding so RAM stays ultra-low.
 pub struct AssetBank {
-    masters: [RgbaImage; 12],
+    masters: [RgbaImage; 48],
     loaded: HashMap<CharacterId, CharacterSprites>,
 }
 
@@ -213,6 +431,48 @@ impl AssetBank {
             decode_png(include_bytes!("../../../src/assets/food/veggie/master/veggie-master.png")),
             decode_png(include_bytes!("../../../src/assets/food/potato/master/potato-master.png")),
             decode_png(include_bytes!("../../../src/assets/food/fruit/master/fruit-master.png")),
+            // Fantasy Pack
+            decode_png(include_bytes!("../../../src/assets/fantasy/slime/master/slime-master.png")),
+            decode_png(include_bytes!("../../../src/assets/fantasy/dino/master/dino-master.png")),
+            decode_png(include_bytes!("../../../src/assets/fantasy/ghost/master/ghost-master.png")),
+            decode_png(include_bytes!("../../../src/assets/fantasy/mushroom/master/mushroom-master.png")),
+            decode_png(include_bytes!("../../../src/assets/fantasy/dragon/master/dragon-master.png")),
+            decode_png(include_bytes!("../../../src/assets/fantasy/robot/master/robot-master.png")),
+            // Cozy Pack
+            decode_png(include_bytes!("../../../src/assets/cozy/capybara/master/capybara-master.png")),
+            decode_png(include_bytes!("../../../src/assets/cozy/frog/master/frog-master.png")),
+            decode_png(include_bytes!("../../../src/assets/cozy/duck/master/duck-master.png")),
+            decode_png(include_bytes!("../../../src/assets/cozy/shiba/master/shiba-master.png")),
+            decode_png(include_bytes!("../../../src/assets/cozy/axolotl/master/axolotl-master.png")),
+            decode_png(include_bytes!("../../../src/assets/cozy/penguin/master/penguin-master.png")),
+            // Mythic Pack
+            decode_png(include_bytes!("../../../src/assets/mythic/kitsune/master/kitsune-master.png")),
+            decode_png(include_bytes!("../../../src/assets/mythic/phoenix/master/phoenix-master.png")),
+            decode_png(include_bytes!("../../../src/assets/mythic/unicorn/master/unicorn-master.png")),
+            decode_png(include_bytes!("../../../src/assets/mythic/yeti/master/yeti-master.png")),
+            decode_png(include_bytes!("../../../src/assets/mythic/kraken/master/kraken-master.png")),
+            decode_png(include_bytes!("../../../src/assets/mythic/pegasus/master/pegasus-master.png")),
+            // Ocean Pack
+            decode_png(include_bytes!("../../../src/assets/ocean/whale/master/whale-master.png")),
+            decode_png(include_bytes!("../../../src/assets/ocean/octopus/master/octopus-master.png")),
+            decode_png(include_bytes!("../../../src/assets/ocean/shark/master/shark-master.png")),
+            decode_png(include_bytes!("../../../src/assets/ocean/jellyfish/master/jellyfish-master.png")),
+            decode_png(include_bytes!("../../../src/assets/ocean/crab/master/crab-master.png")),
+            decode_png(include_bytes!("../../../src/assets/ocean/seal/master/seal-master.png")),
+            // Element Pack
+            decode_png(include_bytes!("../../../src/assets/element/ember/master/ember-master.png")),
+            decode_png(include_bytes!("../../../src/assets/element/droplet/master/droplet-master.png")),
+            decode_png(include_bytes!("../../../src/assets/element/sprout/master/sprout-master.png")),
+            decode_png(include_bytes!("../../../src/assets/element/spark/master/spark-master.png")),
+            decode_png(include_bytes!("../../../src/assets/element/frost/master/frost-master.png")),
+            decode_png(include_bytes!("../../../src/assets/element/nimbus/master/nimbus-master.png")),
+            // Space Pack
+            decode_png(include_bytes!("../../../src/assets/space/astronaut/master/astronaut-master.png")),
+            decode_png(include_bytes!("../../../src/assets/space/alien/master/alien-master.png")),
+            decode_png(include_bytes!("../../../src/assets/space/ufo/master/ufo-master.png")),
+            decode_png(include_bytes!("../../../src/assets/space/star/master/star-master.png")),
+            decode_png(include_bytes!("../../../src/assets/space/saturn/master/saturn-master.png")),
+            decode_png(include_bytes!("../../../src/assets/space/moon/master/moon-master.png")),
         ];
 
         Self {
@@ -354,6 +614,48 @@ fn load_character(id: CharacterId) -> CharacterSprites {
         CharacterId::Veggie => standard_clips!("food/veggie", 4.5, 8.0, 4.5, 7.5, 7.5),
         CharacterId::Potato => standard_clips!("food/potato", 4.5, 8.0, 4.5, 7.5, 7.5),
         CharacterId::Fruit => standard_clips!("food/fruit", 4.5, 8.0, 4.5, 7.5, 7.5),
+        // Pack 3: Fantasy
+        CharacterId::Slime => standard_clips!("fantasy/slime", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Dino => standard_clips!("fantasy/dino", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Ghost => standard_clips!("fantasy/ghost", 4.5, 7.5, 4.5, 7.5, 7.5),
+        CharacterId::Mushroom => standard_clips!("fantasy/mushroom", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Dragon => standard_clips!("fantasy/dragon", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Robot => standard_clips!("fantasy/robot", 4.5, 8.0, 4.5, 7.5, 7.5),
+        // Pack 4: Cozy
+        CharacterId::Capybara => standard_clips!("cozy/capybara", 4.0, 7.5, 4.0, 7.0, 7.5),
+        CharacterId::Frog => standard_clips!("cozy/frog", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Duck => standard_clips!("cozy/duck", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Shiba => standard_clips!("cozy/shiba", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Axolotl => standard_clips!("cozy/axolotl", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Penguin => standard_clips!("cozy/penguin", 4.5, 8.0, 4.5, 7.5, 7.5),
+        // Pack 5: Mythic
+        CharacterId::Kitsune => standard_clips!("mythic/kitsune", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Phoenix => standard_clips!("mythic/phoenix", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Unicorn => standard_clips!("mythic/unicorn", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Yeti => standard_clips!("mythic/yeti", 4.0, 7.5, 4.0, 7.0, 7.5),
+        CharacterId::Kraken => standard_clips!("mythic/kraken", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Pegasus => standard_clips!("mythic/pegasus", 4.5, 8.5, 4.5, 7.5, 7.5),
+        // Pack 6: Ocean
+        CharacterId::Whale => standard_clips!("ocean/whale", 4.0, 7.5, 4.0, 7.0, 7.5),
+        CharacterId::Octopus => standard_clips!("ocean/octopus", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Shark => standard_clips!("ocean/shark", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Jellyfish => standard_clips!("ocean/jellyfish", 4.0, 7.5, 4.0, 7.0, 7.5),
+        CharacterId::Crab => standard_clips!("ocean/crab", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Seal => standard_clips!("ocean/seal", 4.0, 7.5, 4.0, 7.0, 7.5),
+        // Pack 7: Element
+        CharacterId::Ember => standard_clips!("element/ember", 5.0, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Droplet => standard_clips!("element/droplet", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Sprout => standard_clips!("element/sprout", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Spark => standard_clips!("element/spark", 5.0, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Frost => standard_clips!("element/frost", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Nimbus => standard_clips!("element/nimbus", 4.0, 7.5, 4.0, 7.0, 7.5),
+        // Pack 8: Space
+        CharacterId::Astronaut => standard_clips!("space/astronaut", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Alien => standard_clips!("space/alien", 4.5, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Ufo => standard_clips!("space/ufo", 5.0, 8.5, 4.5, 7.5, 7.5),
+        CharacterId::Star => standard_clips!("space/star", 4.5, 8.0, 4.5, 7.5, 7.5),
+        CharacterId::Saturn => standard_clips!("space/saturn", 4.0, 7.5, 4.0, 7.0, 7.5),
+        CharacterId::Moon => standard_clips!("space/moon", 4.0, 7.5, 4.0, 7.0, 7.5),
     };
 
     CharacterSprites {

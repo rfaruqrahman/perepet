@@ -9,11 +9,13 @@ use super::assets::{
     STAGE_HEIGHT, STAGE_WIDTH,
 };
 use super::autostart;
-use super::behavior::{BehaviorState, PetBehavior, WorkArea};
-use super::canvas::PremulBgraCanvas;
-use super::font::{draw_heart_emote, draw_text_logical, measure_text_logical};
+use super::behavior::{screen_walk_bounds, BehaviorState, PetBehavior, WorkArea};
+use super::canvas::{PremulBgraCanvas, SpriteOrientation};
+use super::focus::{draw_focus_pill, FocusPhase, FocusTimer, FocusTransition};
+use super::font::{draw_heart_emote, draw_text_logical, draw_typing_sparkle, measure_text_logical};
 use super::menu::{MenuAction, MenuSide, MenuView, PetMenuState};
-use super::prefs::AppPreferences;
+use super::prefs::{slot_spawn_offset_logical, AppPreferences, MAX_PET_COUNT};
+use super::sfx::{self, SfxKind};
 use super::toy_art::{draw_toy_art, ToyKind};
 use super::updater::{self, UpdateEvent, UpdateState, CURRENT_VERSION};
 
@@ -88,6 +90,15 @@ extern "C" {
         out_r: *mut i32,
         out_b: *mut i32,
     );
+    fn perepet_mac_get_roam_work_area(
+        x: f64,
+        y: f64,
+        out_l: *mut i32,
+        out_t: *mut i32,
+        out_r: *mut i32,
+        out_b: *mut i32,
+    );
+    fn perepet_mac_seconds_since_key_event() -> f64;
     fn perepet_mac_get_cursor(out_x: *mut f64, out_y: *mut f64);
     fn perepet_mac_enum_windows(
         exclude_pid: i32,
@@ -102,6 +113,10 @@ extern "C" {
         pet_count: u8,
         pet_size_idx: u8,
         autostart_enabled: bool,
+        sfx_enabled: bool,
+        typing_enabled: bool,
+        focus_root_utf8: *const c_char,
+        focus_label_utf8: *const c_char,
         update_label_utf8: *const c_char,
         update_disabled: bool,
         tooltip_utf8: *const c_char,
@@ -112,6 +127,19 @@ fn work_area_at(x: f64, y: f64) -> WorkArea {
     let (mut l, mut t, mut r, mut b) = (0, 25, 1440, 830);
     unsafe {
         perepet_mac_get_work_area_for_point(x, y, &mut l, &mut t, &mut r, &mut b);
+    }
+    WorkArea {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    }
+}
+
+fn roam_work_area_at(x: f64, y: f64) -> WorkArea {
+    let (mut l, mut t, mut r, mut b) = (0, 25, 1440, 830);
+    unsafe {
+        perepet_mac_get_roam_work_area(x, y, &mut l, &mut t, &mut r, &mut b);
     }
     WorkArea {
         left: l,
@@ -203,20 +231,29 @@ struct MacPet {
     menu: PetMenuState,
     pending_press: Option<PendingPress>,
     is_dragging: bool,
+    drag_last_sample: Option<(f64, f64, Instant)>,
+    drag_vel: (f64, f64),
     last_click_at: Option<Instant>,
     pending_single_click: Option<Instant>,
 }
 
 impl MacPet {
+    #[allow(clippy::too_many_arguments)]
     fn render_and_present(
         &mut self,
         assets: &mut AssetBank,
         pet_count: u8,
         pet_size: PetSize,
+        sfx_enabled: bool,
+        typing_enabled: bool,
+        focus_badge: Option<&(String, bool)>,
+        focus_work_mins: u32,
+        focus_streak: u32,
         autostart_enabled: bool,
         update_state: &UpdateState,
         bring_front: bool,
     ) {
+        let now = Instant::now();
         let s = self.backing_scale.clamp(1.0, 4.0);
         let pw = (STAGE_WIDTH as f64 * s).round() as i32;
         let ph = (STAGE_HEIGHT as f64 * s).round() as i32;
@@ -227,12 +264,18 @@ impl MacPet {
 
         let total_scale = pet_size.scale() * s;
         let anchor_x = pw / 2;
-        let anchor_y = ph + (SPRITE_BOTTOM_MARGIN_PX * total_scale).round() as i32;
+        let typing_bob_phys = (self.behavior.typing_bob_y_logical(now) * s).round() as i32;
+        let anchor_y = ph + (SPRITE_BOTTOM_MARGIN_PX * total_scale).round() as i32 - typing_bob_phys;
         let dst_w = (SPRITE_FRAME_SIZE as f64 * total_scale).round() as i32;
         let dst_h = (SPRITE_FRAME_SIZE as f64 * total_scale).round() as i32;
         let dst_x = anchor_x - dst_w / 2;
         let dst_y = anchor_y - dst_h;
         let flip_x = self.behavior.direction == Direction::Left;
+        let orientation = match self.behavior.climb_side() {
+            Some(Direction::Left) => SpriteOrientation::ClimbLeftWall,
+            Some(Direction::Right) => SpriteOrientation::ClimbRightWall,
+            None => SpriteOrientation::Upright { flip_x },
+        };
 
         let character = self.behavior.character;
         let anim = self.behavior.anim;
@@ -248,12 +291,12 @@ impl MacPet {
         };
         canvas.clear();
 
-        // 1. Pet sprite + Sleep Zzz overlay
+        // 1. Pet sprite (upright or rotated 90° wall-crawling!) + Sleep Zzz overlay
         {
             let sprites = assets.sprites(character);
             let clip = sprites.clip(anim);
             let frame = &clip.frames[frame_idx.min(clip.frames.len() - 1)];
-            canvas.blit_nearest_phys(frame, dst_x, dst_y, dst_w, dst_h, flip_x);
+            canvas.blit_nearest_oriented_phys(frame, dst_x, dst_y, dst_w, dst_h, orientation);
             if let Some(ref ov_frames) = clip.overlay_frames {
                 let ov = &ov_frames[overlay_idx.min(ov_frames.len() - 1)];
                 let ov_shift = if flip_x {
@@ -265,13 +308,33 @@ impl MacPet {
             }
         }
 
-        // 2. Floating pixel-art heart emote
-        if let Some(progress) = self.behavior.heart_emote_progress(Instant::now()) {
+        // 2. Floating pixel-art heart emote / typing sparkle
+        if let Some(progress) = self.behavior.heart_emote_progress(now) {
             let sway = ((progress * std::f64::consts::TAU).sin() * 3.0 * s).round() as i32;
             let base_y = (dst_y as f64 + 12.0 * total_scale) - (18.0 * s * progress);
             let cy = (base_y.round() as i32).max((10.0 * s).round() as i32);
             let unit_phys = (1.5 * s).round().max(2.0) as i32;
             draw_heart_emote(&mut canvas, anchor_x + sway, cy, unit_phys);
+        } else if let Some(progress) = self.behavior.typing_sparkle_progress(now) {
+            let sway = ((progress * std::f64::consts::PI).sin() * 5.0 * s).round() as i32;
+            let base_y = (dst_y as f64 + 16.0 * total_scale) - (14.0 * s * progress);
+            let cy = (base_y.round() as i32).max((8.0 * s).round() as i32);
+            let unit_phys = (1.2 * s).round().max(2.0) as i32;
+            draw_typing_sparkle(&mut canvas, anchor_x + sway, cy, unit_phys);
+        }
+
+        // 2b. Pomodoro countdown pill cleanly above primary pet
+        if self.slot == 1 && !self.menu.open {
+            if let Some((ref label, is_break)) = focus_badge {
+                let top_y_logical = ((dst_y as f64 + 10.0 * total_scale) / s - 16.0).max(4.0);
+                draw_focus_pill(
+                    &mut canvas,
+                    STAGE_WIDTH as f64 * 0.5,
+                    top_y_logical,
+                    label,
+                    *is_break,
+                );
+            }
         }
 
         // 3. Right-click popup menu + hover tooltip
@@ -282,6 +345,11 @@ impl MacPet {
                 character,
                 pet_count,
                 pet_size,
+                sfx_enabled,
+                typing_enabled,
+                focus_badge.map(|(t, _)| t.as_str()),
+                focus_work_mins,
+                focus_streak,
                 autostart_enabled,
                 update_state,
             );
@@ -653,7 +721,9 @@ struct MacAppState {
     update_rx: Receiver<UpdateEvent>,
     active_toy: Option<MacToy>,
     aim_session: Option<MacAimSession>,
+    focus: FocusTimer,
     last_perch_check: Instant,
+    last_curiosity_check: Instant,
     last_tick: Instant,
     timer_ms: u32,
 }
@@ -675,7 +745,9 @@ impl MacAppState {
             update_rx,
             active_toy: None,
             aim_session: None,
+            focus: FocusTimer::default(),
             last_perch_check: now,
+            last_curiosity_check: now,
             last_tick: now,
             timer_ms: 0,
         }
@@ -685,24 +757,99 @@ impl MacAppState {
         self.pets.iter().position(|p| p.win_id == win_id)
     }
 
+    fn today_focus_streak(&self) -> u32 {
+        let today = sfx::local_date_string();
+        self.prefs.today_focus_streak(&today)
+    }
+
     fn render_pet(&mut self, idx: usize, bring_front: bool) {
         let count = self.prefs.pet_count;
         let size = self.prefs.pet_size;
+        let sfx_on = self.prefs.sfx_enabled;
+        let typing_on = self.prefs.typing_buddy_enabled;
+        let badge = self.focus.badge_text(Instant::now());
+        let focus_mins = self.focus.work_mins;
+        let streak = self.today_focus_streak();
         let auto = self.autostart_enabled;
         let upd = self.update_state.clone();
-        self.pets[idx].render_and_present(&mut self.assets, count, size, auto, &upd, bring_front);
+        self.pets[idx].render_and_present(
+            &mut self.assets,
+            count,
+            size,
+            sfx_on,
+            typing_on,
+            badge.as_ref(),
+            focus_mins,
+            streak,
+            auto,
+            &upd,
+            bring_front,
+        );
     }
 
     fn redraw_open_menus(&mut self) {
-        let count = self.prefs.pet_count;
-        let size = self.prefs.pet_size;
-        let auto = self.autostart_enabled;
-        let upd = self.update_state.clone();
-        for pet in &mut self.pets {
-            if pet.menu.open {
-                pet.render_and_present(&mut self.assets, count, size, auto, &upd, false);
+        for i in 0..self.pets.len() {
+            if self.pets[i].menu.open {
+                self.render_pet(i, false);
             }
         }
+    }
+
+    fn sync_focus_mode(&mut self) {
+        let working = self.focus.is_working();
+        for i in 0..self.pets.len() {
+            let _ = self.pets[i].behavior.set_focus_working(working);
+        }
+        for i in 0..self.pets.len() {
+            self.render_pet(i, false);
+        }
+    }
+
+    fn toggle_sfx(&mut self) {
+        self.prefs.sfx_enabled = !self.prefs.sfx_enabled;
+        self.prefs.save();
+        if self.prefs.sfx_enabled {
+            sfx::play(SfxKind::Pet, true);
+        }
+        self.redraw_open_menus();
+    }
+
+    fn toggle_typing_buddy(&mut self) {
+        self.prefs.typing_buddy_enabled = !self.prefs.typing_buddy_enabled;
+        self.prefs.save();
+        if self.prefs.typing_buddy_enabled {
+            sfx::play(SfxKind::Pet, self.prefs.sfx_enabled);
+        }
+        self.redraw_open_menus();
+    }
+
+    fn call_all_pets(&mut self, anchor_center_x: f64) {
+        self.set_pets_visible(true);
+        sfx::play(SfxKind::Whistle, self.prefs.sfx_enabled);
+        for i in 0..self.pets.len() {
+            if self.pets[i].menu.open {
+                self.pets[i].menu.close();
+                self.pets[i].behavior.set_menu_open(false);
+                unsafe {
+                    perepet_mac_set_key_focus(self.pets[i].win_id, false);
+                }
+            }
+            let cx = self.pets[i].behavior.pos_x + STAGE_WIDTH as f64 * 0.5;
+            let cy = self.pets[i].behavior.pos_y + STAGE_HEIGHT as f64 * 0.5;
+            let wa = roam_work_area_at(cx, cy);
+            let tier = ((i + 1) / 2) as f64;
+            let sign = if i % 2 == 0 { -1.0 } else { 1.0 };
+            let crowd_offset = if i == 0 { 0.0 } else { sign * tier * 42.0 };
+            let target_x = anchor_center_x - STAGE_WIDTH as f64 * 0.5 + crowd_offset;
+            let size = self.prefs.pet_size;
+            if self.pets[i]
+                .behavior
+                .start_rally_to(target_x, wa, STAGE_WIDTH, size, 1.0)
+            {
+                self.render_pet(i, false);
+            }
+        }
+        self.update_timer_cadence();
     }
 
     fn prune_unused_assets(&mut self) {
@@ -716,16 +863,14 @@ impl MacAppState {
         }
         let wa = work_area_at(100.0, 100.0);
         let centered_x = wa.left + (wa.width() - STAGE_WIDTH) / 2;
-        let max_x = (wa.right - STAGE_WIDTH).max(wa.left);
+        let (min_x, max_x) = screen_walk_bounds(wa, STAGE_WIDTH, self.prefs.pet_size, 1.0);
         let floor_y = (wa.bottom - STAGE_HEIGHT).max(wa.top);
-        let offset = match slot {
-            2 => -175,
-            3 => 175,
-            _ => 0,
-        };
-        let target_x = (centered_x + offset).clamp(wa.left, max_x);
+        let offset = slot_spawn_offset_logical(slot).round() as i32;
+        let target_x =
+            (centered_x + offset).clamp(min_x.round() as i32, max_x.round() as i32);
+        let drop_height = 110 + ((slot.saturating_sub(1) % 4) as i32) * 26;
         let target_y = if drop_in && slot > 1 {
-            (floor_y - 115).clamp(wa.top, floor_y)
+            (floor_y - drop_height).clamp(wa.top, floor_y)
         } else {
             floor_y
         };
@@ -743,12 +888,13 @@ impl MacAppState {
         let backing_scale = unsafe { perepet_mac_get_backing_scale(win_id) }.clamp(1.0, 4.0);
 
         let character = self.prefs.character_for_slot(slot);
-        let direction = if slot == 2 {
+        let direction = if slot % 2 == 0 {
             Direction::Left
         } else {
             Direction::Right
         };
         let mut behavior = PetBehavior::new(character, direction, target_x, target_y);
+        behavior.focus_working = self.focus.is_working();
         if drop_in && slot > 1 {
             behavior.start_drop_if_airborne(wa, STAGE_HEIGHT, 1.0);
         }
@@ -762,6 +908,8 @@ impl MacAppState {
             menu: PetMenuState::default(),
             pending_press: None,
             is_dragging: false,
+            drag_last_sample: None,
+            drag_vel: (0.0, 0.0),
             last_click_at: None,
             pending_single_click: None,
         };
@@ -776,7 +924,7 @@ impl MacAppState {
     }
 
     fn apply_pet_count(&mut self, desired: u8) {
-        let count = desired.clamp(1, 3);
+        let count = desired.clamp(1, MAX_PET_COUNT);
         self.prefs.pet_count = count;
         self.prefs.save();
 
@@ -797,6 +945,14 @@ impl MacAppState {
         }
         self.prune_unused_assets();
         self.redraw_open_menus();
+        for i in 0..self.pets.len() {
+            if self.pets[i].menu.open {
+                self.render_pet(i, true);
+                unsafe {
+                    perepet_mac_set_key_focus(self.pets[i].win_id, true);
+                }
+            }
+        }
         self.update_timer_cadence();
     }
 
@@ -846,19 +1002,16 @@ impl MacAppState {
         let wa = work_area_at(100.0, 100.0);
         for i in 0..self.pets.len() {
             let slot = self.pets[i].slot;
+            let size = self.prefs.pet_size;
             let centered_x = wa.left + (wa.width() - STAGE_WIDTH) / 2;
-            let max_x = (wa.right - STAGE_WIDTH).max(wa.left);
+            let (min_x, max_x) = screen_walk_bounds(wa, STAGE_WIDTH, size, 1.0);
             let floor_y = (wa.bottom - STAGE_HEIGHT).max(wa.top);
-            let offset = match slot {
-                2 => -175,
-                3 => 175,
-                _ => 0,
-            };
-            let tx = (centered_x + offset).clamp(wa.left, max_x);
+            let offset = slot_spawn_offset_logical(slot).round() as i32;
+            let tx = (centered_x + offset).clamp(min_x.round() as i32, max_x.round() as i32);
             self.pets[i].behavior.set_position(tx, floor_y);
             self.pets[i]
                 .behavior
-                .handle_drag_end(wa, STAGE_WIDTH, STAGE_HEIGHT, 1.0);
+                .handle_drag_end(wa, STAGE_WIDTH, STAGE_HEIGHT, size, 1.0, 0.0, 0.0);
             self.render_pet(i, true);
         }
         self.update_timer_cadence();
@@ -928,9 +1081,10 @@ impl MacAppState {
     fn sync_status_menu(&mut self) {
         self.autostart_enabled = autostart::is_enabled();
         let size_idx = match self.prefs.pet_size {
-            PetSize::Small => 0,
-            PetSize::Medium => 1,
-            PetSize::Large => 2,
+            PetSize::ExtraSmall => 0,
+            PetSize::Small => 1,
+            PetSize::Medium => 2,
+            PetSize::Large => 3,
         };
         let (upd_label, upd_disabled, tip) = match &self.update_state {
             UpdateState::Available { version, .. } => (
@@ -964,6 +1118,16 @@ impl MacAppState {
                 "Perepet".to_string(),
             ),
         };
+        let now = Instant::now();
+        let streak = self.today_focus_streak();
+        let focus_root = format!("Focus Timer (Today: {streak})");
+        let focus_lbl = match self.focus.phase {
+            FocusPhase::Working => format!("Focus Active ({})", self.focus.format_mm_ss(now)),
+            FocusPhase::Break => format!("Break Time ({})", self.focus.format_mm_ss(now)),
+            FocusPhase::Off => "Start 25m Focus".to_string(),
+        };
+        let c_focus_root = CString::new(focus_root).unwrap_or_default();
+        let c_focus = CString::new(focus_lbl).unwrap_or_default();
         let c_lbl = CString::new(upd_label).unwrap_or_default();
         let c_tip = CString::new(tip).unwrap_or_default();
         unsafe {
@@ -972,6 +1136,10 @@ impl MacAppState {
                 self.prefs.pet_count,
                 size_idx,
                 self.autostart_enabled,
+                self.prefs.sfx_enabled,
+                self.prefs.typing_buddy_enabled,
+                c_focus_root.as_ptr(),
+                c_focus.as_ptr(),
                 c_lbl.as_ptr(),
                 upd_disabled,
                 c_tip.as_ptr(),
@@ -1010,28 +1178,40 @@ impl MacAppState {
     }
 
     fn finish_pet_drag(&mut self, idx: usize) {
+        let (vx, vy) = self.pets[idx].drag_vel;
+        self.pets[idx].drag_last_sample = None;
+        self.pets[idx].drag_vel = (0.0, 0.0);
+
         let cx = self.pets[idx].behavior.pos_x + STAGE_WIDTH as f64 * 0.5;
         let cy = self.pets[idx].behavior.pos_y + STAGE_HEIGHT as f64 * 0.5;
         let wa = work_area_at(cx, cy);
+        let roam_wa = roam_work_area_at(cx, cy);
         let pet_cx = cx.round() as i32;
         let foot_y = self.pets[idx].behavior.pos_y.round() as i32 + STAGE_HEIGHT;
+        let is_strong_fling = vx.abs() > 140.0 || vy < -120.0;
 
-        let windows = enumerate_app_windows(self.own_pid, wa);
-        if let Some(surf) = find_landing_surface(&windows, wa, pet_cx, foot_y - 26, foot_y + 22) {
-            self.pets[idx].behavior.attach_perch(
-                surf.window_id as isize,
-                surf.left,
-                surf.top,
-                surf.right,
-                STAGE_WIDTH,
-                STAGE_HEIGHT,
-                1.0,
-            );
-        } else {
-            self.pets[idx]
-                .behavior
-                .handle_drag_end(wa, STAGE_WIDTH, STAGE_HEIGHT, 1.0);
+        if !is_strong_fling {
+            let windows = enumerate_app_windows(self.own_pid, wa);
+            if let Some(surf) = find_landing_surface(&windows, wa, pet_cx, foot_y - 26, foot_y + 22)
+            {
+                self.pets[idx].behavior.attach_perch(
+                    surf.window_id as isize,
+                    surf.left,
+                    surf.top,
+                    surf.right,
+                    STAGE_WIDTH,
+                    STAGE_HEIGHT,
+                    1.0,
+                );
+                self.render_pet(idx, true);
+                self.update_timer_cadence();
+                return;
+            }
         }
+        let size = self.prefs.pet_size;
+        self.pets[idx]
+            .behavior
+            .handle_drag_end(roam_wa, STAGE_WIDTH, STAGE_HEIGHT, size, 1.0, vx, vy);
         self.render_pet(idx, true);
         self.update_timer_cadence();
     }
@@ -1057,6 +1237,33 @@ impl MacAppState {
             }
         }
 
+        // 0. Pomodoro / Focus Timer tick
+        let (focus_sec_changed, focus_transition) = self.focus.tick(now);
+        match focus_transition {
+            FocusTransition::WorkCompletedStartBreak => {
+                let today = sfx::local_date_string();
+                let _ = self.prefs.record_focus_completed(&today);
+                sfx::play(SfxKind::FocusDone, self.prefs.sfx_enabled);
+                for i in 0..self.pets.len() {
+                    self.pets[i].behavior.celebrate_focus_break();
+                    self.render_pet(i, false);
+                }
+            }
+            FocusTransition::BreakCompleted => {
+                sfx::play(SfxKind::Greet, self.prefs.sfx_enabled);
+                self.sync_focus_mode();
+            }
+            FocusTransition::None if focus_sec_changed => {
+                for i in 0..self.pets.len() {
+                    if self.pets[i].slot == 1 || self.pets[i].menu.open {
+                        self.render_pet(i, false);
+                    }
+                }
+            }
+            FocusTransition::None => {}
+        }
+
+        let sfx_on = self.prefs.sfx_enabled;
         let own_pid = self.own_pid;
         let toy_perched = self
             .active_toy
@@ -1106,40 +1313,85 @@ impl MacAppState {
             }
         }
 
-        // Individual pet ticks + mid-fall window landing
+        let mut cursor_opt: Option<(f64, f64)> = None;
+        let mut user_is_typing = false;
+        if now.duration_since(self.last_curiosity_check) >= Duration::from_millis(180) {
+            self.last_curiosity_check = now;
+            cursor_opt = Some(cursor_topdown());
+            if self.prefs.typing_buddy_enabled {
+                let secs = unsafe { perepet_mac_seconds_since_key_event() };
+                if secs >= 0.0 && secs < 0.35 {
+                    user_is_typing = true;
+                }
+            }
+        }
+
+        // Individual pet ticks + mouse curiosity + typing buddy + parade + landing
+        let mut parade_leaders: Vec<(usize, f64, Direction, f64)> = Vec::new();
         for i in 0..self.pets.len() {
             let mut redraw = false;
             if let Some(fire_at) = self.pets[i].pending_single_click {
                 if now >= fire_at {
                     self.pets[i].pending_single_click = None;
                     if self.pets[i].behavior.handle_pet_click() {
+                        sfx::play(SfxKind::Pet, sfx_on);
                         redraw = true;
                     }
                 }
             }
+            if let Some((mx, my)) = cursor_opt {
+                if self.pets[i]
+                    .behavior
+                    .observe_cursor(mx, my, STAGE_WIDTH, STAGE_HEIGHT, 1.0, now)
+                {
+                    redraw = true;
+                }
+            }
+            if user_is_typing && self.pets[i].behavior.on_user_typing(now) {
+                redraw = true;
+            }
             let cx = self.pets[i].behavior.pos_x + STAGE_WIDTH as f64 * 0.5;
             let cy = self.pets[i].behavior.pos_y + STAGE_HEIGHT as f64 * 0.5;
-            let wa = work_area_at(cx, cy);
-            let (anim_redraw, moved, falling_prev_foot_y) = self.pets[i].behavior.tick(
+            let single_wa = work_area_at(cx, cy);
+            let roam_wa = roam_work_area_at(cx, cy);
+            let size = self.prefs.pet_size;
+            let outcome = self.pets[i].behavior.tick(
                 now,
                 dt,
                 &mut self.assets,
-                wa,
+                roam_wa,
                 STAGE_WIDTH,
                 STAGE_HEIGHT,
+                size,
                 1.0,
             );
 
+            if outcome.bounced {
+                sfx::play(SfxKind::Bounce, sfx_on);
+            }
+            if outcome.started_walk && self.pets.len() >= 2 && self.active_toy.is_none() {
+                parade_leaders.push((
+                    i,
+                    self.pets[i].behavior.pos_x,
+                    self.pets[i].behavior.direction,
+                    self.pets[i].behavior.walk_target_x,
+                ));
+            }
+
             let mut landed = false;
-            if let Some(prev_foot_y) = falling_prev_foot_y {
+            if let Some(prev_foot_y) = outcome.falling_prev_foot_y {
                 if self.pets[i].behavior.state == BehaviorState::Falling {
                     let new_foot_y = self.pets[i].behavior.pos_y.round() as i32 + STAGE_HEIGHT;
                     let pet_cx =
                         (self.pets[i].behavior.pos_x + STAGE_WIDTH as f64 * 0.5).round() as i32;
-                    let windows = enumerate_app_windows(own_pid, wa);
-                    if let Some(surf) =
-                        find_landing_surface(&windows, wa, pet_cx, prev_foot_y - 2, new_foot_y + 2)
-                    {
+                    let windows = enumerate_app_windows(own_pid, single_wa);
+                    if let Some(surf) = find_landing_surface(
+                        &windows,
+                        single_wa,
+                        pet_cx,
+                        prev_foot_y - 2,
+                        new_foot_y + 2,
+                    ) {
                         self.pets[i].behavior.attach_perch(
                             surf.window_id as isize,
                             surf.left,
@@ -1155,10 +1407,42 @@ impl MacAppState {
                 }
             }
 
-            if redraw || anim_redraw {
+            if redraw || outcome.redraw {
                 self.render_pet(i, landed);
-            } else if moved {
+            } else if outcome.moved {
                 self.pets[i].move_only(false);
+            }
+        }
+
+        // Cozy Follow-the-Leader Parade
+        for (leader_idx, leader_x, leader_dir, leader_target_x) in parade_leaders {
+            let mut joined = 0usize;
+            for j in 0..self.pets.len() {
+                if j == leader_idx || joined >= 3 {
+                    continue;
+                }
+                if (self.pets[j].behavior.pos_x - leader_x).abs() > 260.0 {
+                    continue;
+                }
+                if fastrand::f64() < 0.34 {
+                    let cx = self.pets[j].behavior.pos_x + STAGE_WIDTH as f64 * 0.5;
+                    let cy = self.pets[j].behavior.pos_y + STAGE_HEIGHT as f64 * 0.5;
+                    let roam_wa = roam_work_area_at(cx, cy);
+                    let trail = (joined as f64 + 1.0) * 54.0;
+                    let size = self.prefs.pet_size;
+                    if self.pets[j].behavior.join_parade_walk(
+                        leader_target_x,
+                        leader_dir,
+                        trail,
+                        roam_wa,
+                        STAGE_WIDTH,
+                        size,
+                        1.0,
+                    ) {
+                        self.render_pet(j, false);
+                        joined += 1;
+                    }
+                }
             }
         }
 
@@ -1227,6 +1511,7 @@ impl MacAppState {
                 }
                 if let Some((winner_idx, _)) = winner {
                     self.active_toy = None;
+                    sfx::play(SfxKind::Catch, sfx_on);
                     for i in 0..self.pets.len() {
                         if i == winner_idx {
                             self.pets[i].behavior.finish_chase_catch(true);
@@ -1267,6 +1552,7 @@ impl MacAppState {
             }
             if let Some((left_idx, right_idx)) = greet_pair {
                 let do_jump = fastrand::f64() < 0.35;
+                sfx::play(SfxKind::Greet, sfx_on);
                 self.pets[left_idx]
                     .behavior
                     .trigger_social_greet(Direction::Right, do_jump);
@@ -1432,12 +1718,15 @@ pub extern "C" fn perepet_on_mac_mouse_down(win_id: i32, lx: f64, ly: f64, sx: f
             let (in_panel, action) = app.pets[idx].menu.hit_test(size, lx, ly);
             if let Some(act) = action {
                 match act {
-                    MenuAction::SelectPack(pack) => {
-                        if app.pets[idx].menu.active_pack != pack {
-                            app.pets[idx].menu.active_pack = pack;
-                            app.pets[idx].menu.hovered = None;
-                            app.render_pet(idx, false);
-                        }
+                    MenuAction::PrevPack => {
+                        app.pets[idx].menu.active_pack = app.pets[idx].menu.active_pack.prev();
+                        app.pets[idx].menu.hovered = None;
+                        app.render_pet(idx, false);
+                    }
+                    MenuAction::NextPack => {
+                        app.pets[idx].menu.active_pack = app.pets[idx].menu.active_pack.next();
+                        app.pets[idx].menu.hovered = None;
+                        app.render_pet(idx, false);
                     }
                     MenuAction::SelectCharacter(ch) => {
                         let slot = app.pets[idx].slot;
@@ -1445,6 +1734,7 @@ pub extern "C" fn perepet_on_mac_mouse_down(win_id: i32, lx: f64, ly: f64, sx: f
                         app.prefs.save();
                         app.pets[idx].menu.close();
                         app.pets[idx].behavior.switch_character(ch);
+                        sfx::play(SfxKind::Pet, app.prefs.sfx_enabled);
                         unsafe {
                             perepet_mac_set_key_focus(win_id, false);
                             perepet_mac_set_cursor_hand(false);
@@ -1452,6 +1742,11 @@ pub extern "C" fn perepet_on_mac_mouse_down(win_id: i32, lx: f64, ly: f64, sx: f
                         app.render_pet(idx, false);
                         app.prune_unused_assets();
                         app.update_timer_cadence();
+                    }
+                    MenuAction::CallAllPets => {
+                        let anchor_cx =
+                            app.pets[idx].behavior.pos_x + STAGE_WIDTH as f64 * 0.5;
+                        app.call_all_pets(anchor_cx);
                     }
                     MenuAction::OpenToys => {
                         app.pets[idx].menu.view = MenuView::Toys;
@@ -1479,8 +1774,42 @@ pub extern "C" fn perepet_on_mac_mouse_down(win_id: i32, lx: f64, ly: f64, sx: f
                         app.pets[idx].menu.hovered = None;
                         app.render_pet(idx, false);
                     }
-                    MenuAction::SetPetCount(n) => app.apply_pet_count(n),
+                    MenuAction::DecPetCount => {
+                        if app.prefs.pet_count > 1 {
+                            app.apply_pet_count(app.prefs.pet_count - 1);
+                        }
+                    }
+                    MenuAction::IncPetCount => {
+                        if app.prefs.pet_count < MAX_PET_COUNT {
+                            app.apply_pet_count(app.prefs.pet_count + 1);
+                        }
+                    }
                     MenuAction::SetPetSize(sz) => app.apply_pet_size(sz),
+                    MenuAction::OpenFocus => {
+                        app.pets[idx].menu.view = MenuView::Focus;
+                        app.pets[idx].menu.hovered = None;
+                        app.render_pet(idx, false);
+                    }
+                    MenuAction::ToggleSfx => app.toggle_sfx(),
+                    MenuAction::ToggleTypingBuddy => app.toggle_typing_buddy(),
+                    MenuAction::StartFocus(mins) => {
+                        app.focus.start_work(mins);
+                        app.pets[idx].menu.close();
+                        app.pets[idx].behavior.set_menu_open(false);
+                        unsafe {
+                            perepet_mac_set_key_focus(win_id, false);
+                            perepet_mac_set_cursor_hand(false);
+                        }
+                        app.sync_focus_mode();
+                        app.update_timer_cadence();
+                    }
+                    MenuAction::StopFocus => {
+                        if app.focus.phase != FocusPhase::Off {
+                            app.focus.stop();
+                            app.sync_focus_mode();
+                            app.update_timer_cadence();
+                        }
+                    }
                     MenuAction::ToggleAutostart => {
                         app.autostart_enabled = autostart::toggle();
                         app.redraw_open_menus();
@@ -1519,6 +1848,19 @@ pub extern "C" fn perepet_on_mac_mouse_drag(win_id: i32, sx: f64, sy: f64) {
             return;
         };
         if app.pets[idx].is_dragging {
+            let now = Instant::now();
+            if let Some((px, py, pt)) = app.pets[idx].drag_last_sample {
+                let dt = now.duration_since(pt).as_secs_f64();
+                if dt >= 0.004 && dt <= 0.15 {
+                    let ivx = (sx - px) / dt;
+                    let ivy = (sy - py) / dt;
+                    let (ovx, ovy) = app.pets[idx].drag_vel;
+                    app.pets[idx].drag_vel = (ovx * 0.45 + ivx * 0.55, ovy * 0.45 + ivy * 0.55);
+                } else if dt > 0.15 {
+                    app.pets[idx].drag_vel = (0.0, 0.0);
+                }
+            }
+            app.pets[idx].drag_last_sample = Some((sx, sy, now));
             if let Some(ref press) = app.pets[idx].pending_press {
                 let tx = (sx - press.grab_offset.0).round() as i32;
                 let ty = (sy - press.grab_offset.1).round() as i32;
@@ -1534,6 +1876,8 @@ pub extern "C" fn perepet_on_mac_mouse_drag(win_id: i32, sx: f64, sy: f64) {
                 let tx = (sx - press.grab_offset.0).round() as i32;
                 let ty = (sy - press.grab_offset.1).round() as i32;
                 app.pets[idx].is_dragging = true;
+                app.pets[idx].drag_last_sample = Some((sx, sy, Instant::now()));
+                app.pets[idx].drag_vel = (0.0, 0.0);
                 app.pets[idx].pending_single_click = None;
                 app.pets[idx].menu.close();
                 app.pets[idx].behavior.set_menu_open(false);
@@ -1569,6 +1913,7 @@ pub extern "C" fn perepet_on_mac_mouse_up(win_id: i32, _lx: f64, _ly: f64, _sx: 
                 app.pets[idx].last_click_at = None;
                 app.pets[idx].pending_single_click = None;
                 if app.pets[idx].behavior.handle_pet_double_click() {
+                    sfx::play(SfxKind::Jump, app.prefs.sfx_enabled);
                     app.render_pet(idx, false);
                 }
             } else {
@@ -1654,6 +1999,9 @@ pub extern "C" fn perepet_on_mac_right_click(win_id: i32, _lx: f64, _ly: f64) {
             }
         }
 
+        if app.pets[idx].behavior.state == BehaviorState::Climbing {
+            return;
+        }
         let cx = app.pets[idx].behavior.pos_x + STAGE_WIDTH as f64 * 0.5;
         let cy = app.pets[idx].behavior.pos_y + STAGE_HEIGHT as f64 * 0.5;
         let wa = work_area_at(cx, cy);
@@ -1753,6 +2101,7 @@ pub extern "C" fn perepet_on_mac_aim_up(sx: f64, sy: f64) {
             ((dx * 3.4).clamp(-980.0, 980.0), (dy * 3.4 - 110.0).clamp(-880.0, 420.0))
         };
         let wa = work_area_at(sx, sy);
+        sfx::play(SfxKind::Bounce, app.prefs.sfx_enabled);
         app.active_toy = Some(MacToy::spawn(kind, wa, sx, sy, vx, vy));
         app.last_tick = Instant::now();
         app.update_timer_cadence();
@@ -1776,18 +2125,15 @@ pub extern "C" fn perepet_on_mac_tray_command(cmd_id: i32) {
     with_mac(|app| match cmd_id {
         1001 => app.set_pets_visible(!app.pets_visible),
         1002 => app.reset_positions(),
-        1011 => {
-            app.set_pets_visible(true);
-            app.apply_pet_count(1);
+        1003 => {
+            let (cx, _) = cursor_topdown();
+            app.call_all_pets(cx);
         }
-        1012 => {
+        1101..=1110 => {
             app.set_pets_visible(true);
-            app.apply_pet_count(2);
+            app.apply_pet_count((cmd_id - 1100) as u8);
         }
-        1013 => {
-            app.set_pets_visible(true);
-            app.apply_pet_count(3);
-        }
+        1020 => app.apply_pet_size(PetSize::ExtraSmall),
         1021 => app.apply_pet_size(PetSize::Small),
         1022 => app.apply_pet_size(PetSize::Medium),
         1023 => app.apply_pet_size(PetSize::Large),
@@ -1795,12 +2141,33 @@ pub extern "C" fn perepet_on_mac_tray_command(cmd_id: i32) {
             app.autostart_enabled = autostart::toggle();
             app.redraw_open_menus();
         }
+        1035 => app.toggle_sfx(),
+        1036 => app.toggle_typing_buddy(),
         1040 => app.handle_check_or_apply_update(),
         1050..=1055 => {
             let idx = (cmd_id - 1050) as usize;
             if let Some(&kind) = ToyKind::ALL.get(idx) {
                 app.start_aim(kind);
             }
+        }
+        1060 => {
+            app.focus.stop();
+            app.sync_focus_mode();
+        }
+        1061 => {
+            app.set_pets_visible(true);
+            app.focus.start_work(25);
+            app.sync_focus_mode();
+        }
+        1062 => {
+            app.set_pets_visible(true);
+            app.focus.start_work(15);
+            app.sync_focus_mode();
+        }
+        1063 => {
+            app.set_pets_visible(true);
+            app.focus.start_work(50);
+            app.sync_focus_mode();
         }
         1099 => unsafe {
             perepet_mac_quit();

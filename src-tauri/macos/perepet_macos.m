@@ -4,9 +4,11 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -384,14 +386,18 @@ static int g_lock_fd = -1;
 
 // Dynamic Menu Bar items refreshed before opening
 static NSMenuItem *g_mi_toggle_vis = nil;
-static NSMenuItem *g_mi_count_1 = nil;
-static NSMenuItem *g_mi_count_2 = nil;
-static NSMenuItem *g_mi_count_3 = nil;
+static NSMutableArray<NSMenuItem *> *g_mi_counts = nil;
+static NSMenuItem *g_mi_size_xs = nil;
 static NSMenuItem *g_mi_size_s = nil;
 static NSMenuItem *g_mi_size_m = nil;
 static NSMenuItem *g_mi_size_l = nil;
 static NSMenuItem *g_mi_autostart = nil;
+static NSMenuItem *g_mi_sfx = nil;
+static NSMenuItem *g_mi_typing = nil;
+static NSMenuItem *g_mi_focus_root = nil;
+static NSMenuItem *g_mi_focus_status = nil;
 static NSMenuItem *g_mi_update = nil;
+static NSSound *g_active_sound = nil;
 
 @interface PerepetAppDelegate : NSObject <NSApplicationDelegate, NSMenuDelegate>
 @end
@@ -705,6 +711,55 @@ void perepet_mac_get_work_area_for_point(
     }
 }
 
+void perepet_mac_get_roam_work_area(
+    double x,
+    double y,
+    int32_t *out_l,
+    int32_t *out_t,
+    int32_t *out_r,
+    int32_t *out_b
+) {
+    int32_t bl = 0, bt = 25, br = 1440, bb = 830;
+    perepet_mac_get_work_area_for_point(x, y, &bl, &bt, &br, &bb);
+
+    double ph = primary_screen_height();
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    int32_t ml = bl, mt = bt, mr = br;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (NSScreen *scr in screens) {
+            NSRect vf = scr.visibleFrame;
+            int32_t sl = (int32_t)llround(vf.origin.x);
+            int32_t sr = (int32_t)llround(vf.origin.x + vf.size.width);
+            int32_t st = (int32_t)llround(ph - (vf.origin.y + vf.size.height));
+            int32_t sb = (int32_t)llround(ph - vf.origin.y);
+            if (abs(sb - bb) <= 64 && sl <= mr + 16 && sr >= ml - 16) {
+                int32_t nl = (sl < ml) ? sl : ml;
+                int32_t nr = (sr > mr) ? sr : mr;
+                int32_t nt = (st > mt) ? st : mt;
+                if (nl != ml || nr != mr || nt != mt) {
+                    ml = nl;
+                    mr = nr;
+                    mt = nt;
+                    changed = true;
+                }
+            }
+        }
+    }
+    *out_l = ml;
+    *out_t = mt;
+    *out_r = mr;
+    *out_b = bb;
+}
+
+double perepet_mac_seconds_since_key_event(void) {
+    return (double)CGEventSourceSecondsSinceLastEventType(
+        kCGEventSourceStateCombinedSessionState,
+        kCGEventKeyDown
+    );
+}
+
 void perepet_mac_get_cursor(double *out_x, double *out_y) {
     screen_cursor_topdown(out_x, out_y);
 }
@@ -864,6 +919,7 @@ void perepet_mac_setup_status_bar(const uint8_t *rgba_icon, int32_t icon_w, int3
 
     g_mi_toggle_vis = make_item(@"Hide Pets", 1001);
     [menu addItem:g_mi_toggle_vis];
+    [menu addItem:make_item(@"Call All Pets Here", 1003)];
     [menu addItem:make_item(@"Reset Position", 1002)];
 
     // Throw Snack / Toy submenu
@@ -881,24 +937,27 @@ void perepet_mac_setup_status_bar(const uint8_t *rgba_icon, int32_t icon_w, int3
 
     [menu addItem:[NSMenuItem separatorItem]];
 
-    // Pet Count submenu
+    // Pet Count submenu (1..10)
     NSMenuItem *countRoot = [[NSMenuItem alloc] initWithTitle:@"Pet Count" action:nil keyEquivalent:@""];
     NSMenu *countSub = [[NSMenu alloc] initWithTitle:@"Pet Count"];
-    g_mi_count_1 = make_item(@"1 Pet", 1011);
-    g_mi_count_2 = make_item(@"2 Pets", 1012);
-    g_mi_count_3 = make_item(@"3 Pets", 1013);
-    [countSub addItem:g_mi_count_1];
-    [countSub addItem:g_mi_count_2];
-    [countSub addItem:g_mi_count_3];
+    g_mi_counts = [NSMutableArray arrayWithCapacity:10];
+    for (int c = 1; c <= 10; c++) {
+        NSString *title = (c == 1) ? @"1 Pet" : [NSString stringWithFormat:@"%d Pets", c];
+        NSMenuItem *item = make_item(title, 1100 + c);
+        [g_mi_counts addObject:item];
+        [countSub addItem:item];
+    }
     countRoot.submenu = countSub;
     [menu addItem:countRoot];
 
     // Pet Size submenu
     NSMenuItem *sizeRoot = [[NSMenuItem alloc] initWithTitle:@"Pet Size" action:nil keyEquivalent:@""];
     NSMenu *sizeSub = [[NSMenu alloc] initWithTitle:@"Pet Size"];
-    g_mi_size_s = make_item(@"Small", 1021);
-    g_mi_size_m = make_item(@"Medium", 1022);
-    g_mi_size_l = make_item(@"Large", 1023);
+    g_mi_size_xs = make_item(@"Extra Small (XS)", 1020);
+    g_mi_size_s = make_item(@"Small (S)", 1021);
+    g_mi_size_m = make_item(@"Medium (M)", 1022);
+    g_mi_size_l = make_item(@"Large (L)", 1023);
+    [sizeSub addItem:g_mi_size_xs];
     [sizeSub addItem:g_mi_size_s];
     [sizeSub addItem:g_mi_size_m];
     [sizeSub addItem:g_mi_size_l];
@@ -906,6 +965,24 @@ void perepet_mac_setup_status_bar(const uint8_t *rgba_icon, int32_t icon_w, int3
     [menu addItem:sizeRoot];
 
     [menu addItem:[NSMenuItem separatorItem]];
+
+    // Focus Timer (Pomodoro) submenu
+    g_mi_focus_root = [[NSMenuItem alloc] initWithTitle:@"Focus Timer" action:nil keyEquivalent:@""];
+    NSMenu *focusSub = [[NSMenu alloc] initWithTitle:@"Focus Timer"];
+    g_mi_focus_status = make_item(@"Start 25m Focus", 1061);
+    [focusSub addItem:g_mi_focus_status];
+    [focusSub addItem:make_item(@"Start 15m Quick Focus", 1062)];
+    [focusSub addItem:make_item(@"Start 50m Deep Focus", 1063)];
+    [focusSub addItem:[NSMenuItem separatorItem]];
+    [focusSub addItem:make_item(@"Stop Focus Timer", 1060)];
+    g_mi_focus_root.submenu = focusSub;
+    [menu addItem:g_mi_focus_root];
+
+    g_mi_sfx = make_item(@"Cozy 8-Bit Sound", 1035);
+    [menu addItem:g_mi_sfx];
+
+    g_mi_typing = make_item(@"Typing Buddy Reaction", 1036);
+    [menu addItem:g_mi_typing];
 
     g_mi_autostart = make_item(@"Run at Login", 1030);
     [menu addItem:g_mi_autostart];
@@ -925,6 +1002,10 @@ void perepet_mac_update_status_menu(
     uint8_t pet_count,
     uint8_t pet_size_idx,
     bool autostart_enabled,
+    bool sfx_enabled,
+    bool typing_enabled,
+    const char *focus_root_utf8,
+    const char *focus_label_utf8,
     const char *update_label_utf8,
     bool update_disabled,
     const char *tooltip_utf8
@@ -932,16 +1013,33 @@ void perepet_mac_update_status_menu(
     if (g_mi_toggle_vis) {
         g_mi_toggle_vis.title = pets_visible ? @"Hide Pets" : @"Show Pets";
     }
-    if (g_mi_count_1) g_mi_count_1.state = (pet_count == 1) ? NSControlStateValueOn : NSControlStateValueOff;
-    if (g_mi_count_2) g_mi_count_2.state = (pet_count == 2) ? NSControlStateValueOn : NSControlStateValueOff;
-    if (g_mi_count_3) g_mi_count_3.state = (pet_count == 3) ? NSControlStateValueOn : NSControlStateValueOff;
+    if (g_mi_counts) {
+        for (NSUInteger i = 0; i < g_mi_counts.count; i++) {
+            g_mi_counts[i].state = ((uint8_t)(i + 1) == pet_count)
+                ? NSControlStateValueOn
+                : NSControlStateValueOff;
+        }
+    }
 
-    if (g_mi_size_s) g_mi_size_s.state = (pet_size_idx == 0) ? NSControlStateValueOn : NSControlStateValueOff;
-    if (g_mi_size_m) g_mi_size_m.state = (pet_size_idx == 1) ? NSControlStateValueOn : NSControlStateValueOff;
-    if (g_mi_size_l) g_mi_size_l.state = (pet_size_idx == 2) ? NSControlStateValueOn : NSControlStateValueOff;
+    if (g_mi_size_xs) g_mi_size_xs.state = (pet_size_idx == 0) ? NSControlStateValueOn : NSControlStateValueOff;
+    if (g_mi_size_s) g_mi_size_s.state = (pet_size_idx == 1) ? NSControlStateValueOn : NSControlStateValueOff;
+    if (g_mi_size_m) g_mi_size_m.state = (pet_size_idx == 2) ? NSControlStateValueOn : NSControlStateValueOff;
+    if (g_mi_size_l) g_mi_size_l.state = (pet_size_idx == 3) ? NSControlStateValueOn : NSControlStateValueOff;
 
     if (g_mi_autostart) {
         g_mi_autostart.state = autostart_enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (g_mi_sfx) {
+        g_mi_sfx.state = sfx_enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (g_mi_typing) {
+        g_mi_typing.state = typing_enabled ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (g_mi_focus_root && focus_root_utf8) {
+        g_mi_focus_root.title = [NSString stringWithUTF8String:focus_root_utf8];
+    }
+    if (g_mi_focus_status && focus_label_utf8) {
+        g_mi_focus_status.title = [NSString stringWithUTF8String:focus_label_utf8];
     }
     if (g_mi_update && update_label_utf8) {
         g_mi_update.title = [NSString stringWithUTF8String:update_label_utf8];
@@ -949,5 +1047,38 @@ void perepet_mac_update_status_menu(
     }
     if (g_status_item && tooltip_utf8) {
         g_status_item.button.toolTip = [NSString stringWithUTF8String:tooltip_utf8];
+    }
+}
+
+void perepet_mac_play_wav(const uint8_t *bytes, int32_t len) {
+    if (!bytes || len <= 44) return;
+    NSData *data = [NSData dataWithBytes:bytes length:(NSUInteger)len];
+    NSSound *sound = [[NSSound alloc] initWithData:data];
+    if (sound != nil) {
+        g_active_sound = sound;
+        [sound play];
+    }
+}
+
+int32_t perepet_mac_local_hour(void) {
+    time_t now = time(NULL);
+    struct tm local_tm;
+    if (localtime_r(&now, &local_tm) != NULL) {
+        return local_tm.tm_hour;
+    }
+    return 12;
+}
+
+void perepet_mac_local_ymd(int32_t *out_y, int32_t *out_m, int32_t *out_d) {
+    time_t now = time(NULL);
+    struct tm local_tm;
+    if (localtime_r(&now, &local_tm) != NULL) {
+        *out_y = local_tm.tm_year + 1900;
+        *out_m = local_tm.tm_mon + 1;
+        *out_d = local_tm.tm_mday;
+    } else {
+        *out_y = 2026;
+        *out_m = 1;
+        *out_d = 1;
     }
 }

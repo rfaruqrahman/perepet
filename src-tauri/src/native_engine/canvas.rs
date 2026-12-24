@@ -1,5 +1,15 @@
 use super::assets::RgbaImage;
 
+/// Orientation when blitting a 64x64 pet sprite (upright or rotated 90° onto a vertical screen wall).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpriteOrientation {
+    Upright { flip_x: bool },
+    /// Crawling UP the left screen edge: feet (row 61) pressed 0 px flush against left edge, head UP.
+    ClimbLeftWall,
+    /// Crawling UP the right screen edge: feet (row 61) pressed 0 px flush against right edge, head UP.
+    ClimbRightWall,
+}
+
 /// Premultiplied BGRA pixel surface directly compatible with Win32 `UpdateLayeredWindow`.
 pub struct PremulBgraCanvas<'a> {
     pub width: i32,
@@ -97,6 +107,26 @@ impl<'a> PremulBgraCanvas<'a> {
         dst_h: i32,
         flip_x: bool,
     ) {
+        self.blit_nearest_oriented_phys(
+            src,
+            dst_x,
+            dst_y,
+            dst_w,
+            dst_h,
+            SpriteOrientation::Upright { flip_x },
+        );
+    }
+
+    /// Nearest-neighbor blits an RGBA sprite upright or rotated 90° onto the left/right screen edge.
+    pub fn blit_nearest_oriented_phys(
+        &mut self,
+        src: &RgbaImage,
+        dst_x: i32,
+        dst_y: i32,
+        dst_w: i32,
+        dst_h: i32,
+        orientation: SpriteOrientation,
+    ) {
         if dst_w <= 0 || dst_h <= 0 || src.width == 0 || src.height == 0 {
             return;
         }
@@ -113,15 +143,17 @@ impl<'a> PremulBgraCanvas<'a> {
 
         for py in min_y..max_y {
             let dy = py - dst_y;
-            let sy = ((dy * sh) / dst_h).clamp(0, sh - 1) as usize;
-            let src_row = sy * src.width;
+            let uy = ((dy * sh) / dst_h).clamp(0, sh - 1);
             for px in min_x..max_x {
                 let dx = px - dst_x;
-                let mut sx = ((dx * sw) / dst_w).clamp(0, sw - 1);
-                if flip_x {
-                    sx = sw - 1 - sx;
-                }
-                let si = (src_row + sx as usize) * 4;
+                let ux = ((dx * sw) / dst_w).clamp(0, sw - 1);
+                let (sx, sy) = match orientation {
+                    SpriteOrientation::Upright { flip_x: false } => (ux, uy),
+                    SpriteOrientation::Upright { flip_x: true } => (sw - 1 - ux, uy),
+                    SpriteOrientation::ClimbRightWall => (sw - 1 - uy, ux),
+                    SpriteOrientation::ClimbLeftWall => (sw - 1 - uy, sh - 1 - ux),
+                };
+                let si = (sy as usize * src.width + sx as usize) * 4;
                 let a = src.data[si + 3];
                 if a == 0 {
                     continue;

@@ -3,15 +3,21 @@
 **Perepet** adalah aplikasi desktop pet pixel-art yang super ringan untuk **Windows 10/11 & macOS (Apple Silicon & Intel)** — hidup langsung di atas taskbar / Dock dengan gaya cozy retro.
 
 ## Fitur Utama
-- **Ultra-Ringan (Pure Native Rust — Win32 di Windows, Cocoa/AppKit di macOS):** binary & installer super kecil (~600 KB – 1 MB), ~4–9 MB RAM, < 0,4% CPU, tanpa WebView2, Electron, atau Chromium.
-- **Pet Pack Pixel-Art Konsisten (`32×32 → 64×64`):**
+- **Ultra-Ringan (Pure Native Rust — Win32 di Windows, Cocoa/AppKit di macOS):** binary & installer super kecil (~650 KB – 1,4 MB), ~5–9 MB RAM, < 0,4% CPU, tanpa WebView2, Electron, atau Chromium.
+- **8 Pet Pack Orisinal Pixel-Art Konsisten (`32×32 → 64×64`, 48 Karakter):**
   - **Animal Pack:** Beruang, Kucing Oren, Ulat, Kura-kura, Siput, Landak.
-  - **Food Pack:** Roti, Susu Karton, Telur Ceplok, Sayur (Brokoli), Kentang, Buah (Stroberi) *(dan pack lainnya akan terus bertambah)*.
-- **Window-Perching Physics (Pet & Snack):** Drag pet atau lempar camilan/mainan ke tepi atas jendela aplikasi lain (browser, VSCode, Explorer/Finder, dll.) — menempel 0 px rata, ikut bergerak saat jendela dipindah, dan otomatis jatuh dengan gravitasi saat jendela ditutup/diminimize/tertutup.
-- **Interaksi Sosial Antar-Pet:** Saat 2–3 pet bertemu di permukaan yang sama, mereka saling menatap, memunculkan emote hati pixel `♥`, lalu merayakannya bersama.
-- **Mode Pilih & Lempar Snack / Mainan (Aim & Throw):** Klik ikon donat di popup menu (atau *Throw Snack / Toy* di System Tray / Menu Bar) untuk memilih 6 camilan/mainan (Donut, Cookie, Apple, Ball, Yarn, Star), lalu klik untuk menjatuhkan atau drag untuk melempar bebas ke mana saja.
-- **Tooltip Hover & Multi-Pet Deploy (1 – 3 Pet, ukuran `S` / `M` / `L`):** Tooltip pixel muncul otomatis saat hover tombol menu, skala pixel tajam tanpa blur di HiDPI / Retina.
-- **System Tray / Menu Bar, Auto-start & 1-Click Self-Update:** Kontrol cepat dari tray/menu bar, auto-start per-user tanpa hak Administrator, serta update 1-klik dari GitHub Releases (`latest.json`) dengan verifikasi SHA-256.
+  - **Food Pack:** Roti, Susu Karton, Telur Ceplok, Sayur (Brokoli), Kentang, Buah (Stroberi).
+  - **Fantasy Pack:** Slime, Dino, Ghost, Mushroom, Dragon, Robot.
+  - **Cozy Pack:** Capybara (dengan Yuzu!), Frog, Duck, Shiba Inu, Axolotl, Penguin.
+  - **Mythic Pack:** Kitsune, Phoenix, Unicorn, Yeti, Kraken, Pegasus.
+  - **Ocean Pack:** Whale, Octopus, Shark, Jellyfish, Crab, Seal.
+  - **Element Pack:** Ember, Droplet, Sprout, Spark, Frost, Nimbus.
+  - **Space Pack:** Astronaut, Alien, UFO, Star, Saturn, Moon.
+- **Pomodoro / Focus Companion + Daily Streak (`★`):** Panel fokus khusus `15m / 25m / 50m` langsung di menu klik-kanan & Tray/Menu Bar — semua pet langsung duduk tenang (0% jalan/lompat) dengan badge countdown emas, mencatat streak harian, lalu merayakan dengan emote `♥` & fanfare 8-bit saat istirahat!
+- **Fisika Interaktif (Bouncy Fling, Panjat Sisi Layar, Window Perching):** Lempar pet dengan momentum memantul empuk, tonton pet memanjat tepi layar, nongkrong 0 px rata di atas jendela aplikasi terbuka, atau lempar 6 pilihan camilan/mainan dengan mode bidik bebas!
+- **Multi-Pet (1–10) + Call All Pets + Follow Parade + Multi-Monitor Roaming:** Panggil semua pet lari berkerumun ke satu titik lewat tombol lonceng (`🔔`), tonton parade jalan beriringan, dan biarkan pet berjalan melintasi monitor ganda!
+- **Typing Buddy Reaction, Mouse Curiosity, Day/Night Mood & Cozy 8-Bit SFX:** Pet ikut manggut halus & memunculkan kilau `✦` saat kamu mengetik (100% privat tanpa keylogger), melirik kursor, lebih mengantuk di malam hari, serta efek suara chiptune 8-bit sintesis (0 KB audio eksternal).
+- **4 Ukuran (`XS`/`S`/`M`/`L`), Hover Tooltip, Autostart & 1-Click Self-Update.**
 
 ## Build & Rilis
 

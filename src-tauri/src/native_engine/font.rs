@@ -48,6 +48,8 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
         ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
         '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        '<' => [0b00010, 0b00100, 0b01000, 0b10000, 0b01000, 0b00100, 0b00010],
+        '>' => [0b01000, 0b00100, 0b00010, 0b00001, 0b00010, 0b00100, 0b01000],
         _ => [0; 7],
     }
 }
@@ -175,6 +177,98 @@ pub fn draw_treat_icon(canvas: &mut PremulBgraCanvas<'_>, x: f64, y: f64, unit: 
                 _ => continue,
             };
             canvas.fill_rect_logical(x + rx as f64 * unit, y + ry as f64 * unit, unit, unit, col);
+        }
+    }
+}
+
+/// Draws a cute 9x9 pixel-art golden bell icon for the Call All Pets button!
+pub fn draw_bell_icon(canvas: &mut PremulBgraCanvas<'_>, x: f64, y: f64, unit: f64) {
+    const OUTLINE: (u8, u8, u8) = (0x3B, 0x23, 0x14);
+    const GOLD: (u8, u8, u8) = (0xF7, 0xC6, 0x45);
+    const SHINE: (u8, u8, u8) = (0xFF, 0xEE, 0x9C);
+    const SHADE: (u8, u8, u8) = (0xCC, 0x8E, 0x24);
+    const PATTERN: [&str; 9] = [
+        "...###...",
+        "..#SGS#..",
+        ".#SGGGG#.",
+        ".#SGGGG#.",
+        ".#GGGGD#.",
+        "#GGGGGGD#",
+        "#########",
+        "...#D#...",
+        "....#....",
+    ];
+    for (ry, row) in PATTERN.iter().enumerate() {
+        for (rx, ch) in row.chars().enumerate() {
+            let col = match ch {
+                '#' => OUTLINE,
+                'G' => GOLD,
+                'S' => SHINE,
+                'D' => SHADE,
+                _ => continue,
+            };
+            canvas.fill_rect_logical(x + rx as f64 * unit, y + ry as f64 * unit, unit, unit, col);
+        }
+    }
+}
+
+/// Draws a crisp 7x7 pixel-art golden star icon for Daily Focus Streaks!
+pub fn draw_star_icon(canvas: &mut PremulBgraCanvas<'_>, x: f64, y: f64, unit: f64) {
+    const OUTLINE: (u8, u8, u8) = (0x3B, 0x23, 0x14);
+    const GOLD: (u8, u8, u8) = (0xFF, 0xD2, 0x4A);
+    const SHINE: (u8, u8, u8) = (0xFF, 0xF5, 0xB8);
+    const PATTERN: [&str; 7] = [
+        "...#...",
+        "..#S#..",
+        "##SGS##",
+        ".#GGG#.",
+        ".#G#G#.",
+        "#G...G#",
+        ".......",
+    ];
+    for (ry, row) in PATTERN.iter().enumerate() {
+        for (rx, ch) in row.chars().enumerate() {
+            let col = match ch {
+                '#' => OUTLINE,
+                'G' => GOLD,
+                'S' => SHINE,
+                _ => continue,
+            };
+            canvas.fill_rect_logical(x + rx as f64 * unit, y + ry as f64 * unit, unit, unit, col);
+        }
+    }
+}
+
+/// Draws a tiny cozy 5x5 golden sparkle emote (`✦`) when cheering the user on while typing!
+pub fn draw_typing_sparkle(canvas: &mut PremulBgraCanvas<'_>, cx_phys: i32, cy_phys: i32, unit_phys: i32) {
+    const OUTLINE: (u8, u8, u8) = (0x3B, 0x23, 0x14);
+    const GOLD: (u8, u8, u8) = (0xFF, 0xE2, 0x6B);
+    const CORE: (u8, u8, u8) = (0xFF, 0xFB, 0xE8);
+    const PATTERN: [&str; 5] = [
+        "..#..",
+        ".#G#.",
+        "#GCG#",
+        ".#G#.",
+        "..#..",
+    ];
+    let u = unit_phys.max(2);
+    let x0 = cx_phys - (5 * u) / 2;
+    let y0 = cy_phys - (5 * u) / 2;
+    for (ry, row) in PATTERN.iter().enumerate() {
+        for (rx, ch) in row.chars().enumerate() {
+            let (r, g, b) = match ch {
+                '#' => OUTLINE,
+                'G' => GOLD,
+                'C' => CORE,
+                _ => continue,
+            };
+            let px0 = x0 + rx as i32 * u;
+            let py0 = y0 + ry as i32 * u;
+            for py in py0..(py0 + u) {
+                for px in px0..(px0 + u) {
+                    canvas.blend_phys_pixel(px, py, r, g, b, 255);
+                }
+            }
         }
     }
 }

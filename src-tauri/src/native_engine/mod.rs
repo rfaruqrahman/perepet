@@ -2,9 +2,11 @@ pub mod assets;
 pub mod autostart;
 pub mod behavior;
 pub mod canvas;
+pub mod focus;
 pub mod font;
 pub mod menu;
 pub mod prefs;
+pub mod sfx;
 pub mod toy_art;
 pub mod updater;
 

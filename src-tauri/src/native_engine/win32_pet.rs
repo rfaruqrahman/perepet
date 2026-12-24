@@ -11,10 +11,10 @@ use windows_sys::Win32::Foundation::{
     POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
-    MonitorFromPoint, MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST,
+    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+    HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
@@ -22,7 +22,8 @@ use windows_sys::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
+    GetLastInputInfo, ReleaseCapture, SetCapture, TrackMouseEvent, LASTINPUTINFO, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_ESCAPE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
@@ -41,11 +42,13 @@ use super::assets::{
     STAGE_HEIGHT, STAGE_WIDTH,
 };
 use super::autostart;
-use super::behavior::{BehaviorState, PetBehavior, WorkArea};
-use super::canvas::PremulBgraCanvas;
-use super::font::draw_heart_emote;
+use super::behavior::{screen_walk_bounds, BehaviorState, PetBehavior, WorkArea};
+use super::canvas::{PremulBgraCanvas, SpriteOrientation};
+use super::focus::{draw_focus_pill, FocusPhase, FocusTimer, FocusTransition};
+use super::font::{draw_heart_emote, draw_typing_sparkle};
 use super::menu::{MenuAction, MenuSide, MenuView, PetMenuState};
-use super::prefs::AppPreferences;
+use super::prefs::{slot_spawn_offset_logical, AppPreferences, MAX_PET_COUNT};
+use super::sfx::{self, SfxKind};
 use super::surfaces;
 use super::toy::{self, AimSession, TossedToy, ToyKind};
 use super::tray::{self, TrayCommand, TrayIcon, WM_TRAY_ICON};
@@ -184,6 +187,8 @@ struct PetInstance {
     menu: PetMenuState,
     pending_press: Option<PendingPress>,
     is_dragging: bool,
+    drag_last_sample: Option<(i32, i32, Instant)>,
+    drag_vel: (f64, f64),
     last_click_at: Option<Instant>,
     pending_single_click: Option<Instant>,
     tracking_mouse: bool,
@@ -208,26 +213,39 @@ impl PetInstance {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_and_present(
         &mut self,
         assets: &mut AssetBank,
         pet_count: u8,
         pet_size: PetSize,
+        sfx_enabled: bool,
+        typing_enabled: bool,
+        focus_badge: Option<&(String, bool)>,
+        focus_work_mins: u32,
+        focus_streak: u32,
         autostart_enabled: bool,
         update_state: &UpdateState,
     ) {
+        let now = Instant::now();
         let total_scale = pet_size.scale() * self.dpi_scale;
         let pw = self.surface.width;
         let ph = self.surface.height;
 
         // Exact 0 px taskbar baseline contact: row 61 of 64x64 lands on row ph - 1!
         let anchor_x = pw / 2;
-        let anchor_y = ph + (SPRITE_BOTTOM_MARGIN_PX * total_scale).round() as i32;
+        let typing_bob_phys = (self.behavior.typing_bob_y_logical(now) * self.dpi_scale).round() as i32;
+        let anchor_y = ph + (SPRITE_BOTTOM_MARGIN_PX * total_scale).round() as i32 - typing_bob_phys;
         let dst_w = (SPRITE_FRAME_SIZE as f64 * total_scale).round() as i32;
         let dst_h = (SPRITE_FRAME_SIZE as f64 * total_scale).round() as i32;
         let dst_x = anchor_x - dst_w / 2;
         let dst_y = anchor_y - dst_h;
         let flip_x = self.behavior.direction == Direction::Left;
+        let orientation = match self.behavior.climb_side() {
+            Some(Direction::Left) => SpriteOrientation::ClimbLeftWall,
+            Some(Direction::Right) => SpriteOrientation::ClimbRightWall,
+            None => SpriteOrientation::Upright { flip_x },
+        };
 
         // Ensure sprite is decoded before borrowing surface pixels
         let character = self.behavior.character;
@@ -245,12 +263,12 @@ impl PetInstance {
         };
         canvas.clear();
 
-        // 1. Draw pet sprite frame (and optional un-mirrored Sleep Zzz overlay)
+        // 1. Draw pet sprite frame (upright or rotated 90° wall-crawling!) + optional Sleep Zzz overlay
         {
             let sprites = assets.sprites(character);
             let clip = sprites.clip(anim);
             let frame = &clip.frames[frame_idx.min(clip.frames.len() - 1)];
-            canvas.blit_nearest_phys(frame, dst_x, dst_y, dst_w, dst_h, flip_x);
+            canvas.blit_nearest_oriented_phys(frame, dst_x, dst_y, dst_w, dst_h, orientation);
 
             if let Some(ref ov_frames) = clip.overlay_frames {
                 let ov = &ov_frames[overlay_idx.min(ov_frames.len() - 1)];
@@ -263,13 +281,34 @@ impl PetInstance {
             }
         }
 
-        // 1b. Draw floating chunky pixel-art heart emote above head when active
-        if let Some(progress) = self.behavior.heart_emote_progress(Instant::now()) {
+        // 1b. Draw floating chunky pixel-art heart emote / typing sparkle above head
+        if let Some(progress) = self.behavior.heart_emote_progress(now) {
             let sway = ((progress * std::f64::consts::TAU).sin() * 3.0 * dpi_scale).round() as i32;
             let base_y = (dst_y as f64 + 12.0 * total_scale) - (18.0 * dpi_scale * progress);
             let cy = (base_y.round() as i32).max((10.0 * dpi_scale).round() as i32);
             let unit_phys = (1.5 * dpi_scale).round().max(2.0) as i32;
             draw_heart_emote(&mut canvas, anchor_x + sway, cy, unit_phys);
+        } else if let Some(progress) = self.behavior.typing_sparkle_progress(now) {
+            let sway = ((progress * std::f64::consts::PI).sin() * 5.0 * dpi_scale).round() as i32;
+            let base_y = (dst_y as f64 + 16.0 * total_scale) - (14.0 * dpi_scale * progress);
+            let cy = (base_y.round() as i32).max((8.0 * dpi_scale).round() as i32);
+            let unit_phys = (1.2 * dpi_scale).round().max(2.0) as i32;
+            draw_typing_sparkle(&mut canvas, anchor_x + sway, cy, unit_phys);
+        }
+
+        // 1c. Draw compact Pomodoro countdown badge cleanly above primary pet
+        if self.slot == 1 && !self.menu.open {
+            if let Some((ref label, is_break)) = focus_badge {
+                let top_y_logical =
+                    ((dst_y as f64 + 10.0 * total_scale) / dpi_scale - 16.0).max(4.0);
+                draw_focus_pill(
+                    &mut canvas,
+                    STAGE_WIDTH as f64 * 0.5,
+                    top_y_logical,
+                    label,
+                    *is_break,
+                );
+            }
         }
 
         // 2. Draw right-click popup menu on top if open
@@ -280,6 +319,11 @@ impl PetInstance {
                 character,
                 pet_count,
                 pet_size,
+                sfx_enabled,
+                typing_enabled,
+                focus_badge.map(|(s, _)| s.as_str()),
+                focus_work_mins,
+                focus_streak,
                 autostart_enabled,
                 update_state,
             );
@@ -328,7 +372,11 @@ struct AppState {
     active_toy: Option<TossedToy>,
     aim_session: Option<AimSession>,
     aim_requester_idx: Option<usize>,
+    focus: FocusTimer,
     last_perch_check: Instant,
+    last_curiosity_check: Instant,
+    last_input_dw_time: u32,
+    last_cursor_for_typing: (i32, i32),
     last_tick: Instant,
     timer_interval_ms: u32,
 }
@@ -347,7 +395,7 @@ impl AppState {
             cursor_hand,
             assets: AssetBank::new(),
             prefs: AppPreferences::load(),
-            pets: Vec::with_capacity(3),
+            pets: Vec::with_capacity(MAX_PET_COUNT as usize),
             tray: None,
             mutex_handle,
             pets_visible: true,
@@ -361,10 +409,86 @@ impl AppState {
             active_toy: None,
             aim_session: None,
             aim_requester_idx: None,
+            focus: FocusTimer::default(),
             last_perch_check: now,
+            last_curiosity_check: now,
+            last_input_dw_time: get_last_input_tick(),
+            last_cursor_for_typing: get_cursor_screen(),
             last_tick: now,
             timer_interval_ms: 50,
         }
+    }
+
+    fn focus_badge_now(&self) -> Option<(String, bool)> {
+        self.focus.badge_text(Instant::now())
+    }
+
+    fn tray_focus_label(&self) -> String {
+        let now = Instant::now();
+        match self.focus.phase {
+            FocusPhase::Working => format!("Focus Active ({})", self.focus.format_mm_ss(now)),
+            FocusPhase::Break => format!("Break Time ({})", self.focus.format_mm_ss(now)),
+            FocusPhase::Off => "Start 25m Focus".to_string(),
+        }
+    }
+
+    fn sync_focus_mode(&mut self) {
+        let working = self.focus.is_working();
+        for i in 0..self.pets.len() {
+            let _ = self.pets[i].behavior.set_focus_working(working);
+        }
+        for i in 0..self.pets.len() {
+            self.render_pet(i);
+        }
+    }
+
+    fn toggle_sfx(&mut self) {
+        self.prefs.sfx_enabled = !self.prefs.sfx_enabled;
+        self.prefs.save();
+        if self.prefs.sfx_enabled {
+            sfx::play(SfxKind::Pet, true);
+        }
+        self.redraw_open_menus();
+    }
+
+    fn toggle_typing_buddy(&mut self) {
+        self.prefs.typing_buddy_enabled = !self.prefs.typing_buddy_enabled;
+        self.prefs.save();
+        if self.prefs.typing_buddy_enabled {
+            sfx::play(SfxKind::Pet, self.prefs.sfx_enabled);
+        }
+        self.redraw_open_menus();
+    }
+
+    fn call_all_pets(&mut self, anchor_center_x_phys: f64) {
+        sfx::play(SfxKind::Whistle, self.prefs.sfx_enabled);
+        for i in 0..self.pets.len() {
+            if self.pets[i].menu.open {
+                self.pets[i].menu.close();
+                self.pets[i].behavior.set_menu_open(false);
+            }
+            let hwnd = self.pets[i].hwnd;
+            let wa = query_roam_work_area_for_hwnd(hwnd);
+            let pw = self.pets[i].phys_w();
+            let dpi = self.pets[i].dpi_scale;
+            let tier = ((i + 1) / 2) as f64;
+            let sign = if i % 2 == 0 { -1.0 } else { 1.0 };
+            let crowd_offset = if i == 0 { 0.0 } else { sign * tier * 42.0 * dpi };
+            let target_win_x = anchor_center_x_phys - (pw as f64 * 0.5) + crowd_offset;
+            let size = self.prefs.pet_size;
+            if self.pets[i]
+                .behavior
+                .start_rally_to(target_win_x, wa, pw, size, dpi)
+            {
+                self.render_pet(i);
+            }
+        }
+        self.update_timer_cadence();
+    }
+
+    fn today_focus_streak(&self) -> u32 {
+        let today = sfx::local_date_string();
+        self.prefs.today_focus_streak(&today)
     }
 
     fn pet_index_by_hwnd(&self, hwnd: HWND) -> Option<usize> {
@@ -378,9 +502,25 @@ impl AppState {
     fn render_pet(&mut self, idx: usize) {
         let count = self.prefs.pet_count;
         let size = self.prefs.pet_size;
+        let sfx_on = self.prefs.sfx_enabled;
+        let typing_on = self.prefs.typing_buddy_enabled;
+        let badge = self.focus_badge_now();
+        let focus_mins = self.focus.work_mins;
+        let streak = self.today_focus_streak();
         let auto = self.autostart_enabled;
         let upd = self.update_state.clone();
-        self.pets[idx].render_and_present(&mut self.assets, count, size, auto, &upd);
+        self.pets[idx].render_and_present(
+            &mut self.assets,
+            count,
+            size,
+            sfx_on,
+            typing_on,
+            badge.as_ref(),
+            focus_mins,
+            streak,
+            auto,
+            &upd,
+        );
     }
 
     fn trigger_update_check(&mut self, silent: bool) {
@@ -457,7 +597,7 @@ impl AppState {
     }
 
     fn take_excess_hwnds(&mut self, desired: u8) -> (u8, Vec<u8>, Vec<HWND>) {
-        let count = desired.clamp(1, 3);
+        let count = desired.clamp(1, MAX_PET_COUNT);
         self.prefs.pet_count = count;
         self.prefs.save();
 
@@ -485,12 +625,8 @@ impl AppState {
         }
         self.prefs.pet_size = size;
         self.prefs.save();
-
-        let count = self.prefs.pet_count;
-        let auto = self.autostart_enabled;
-        let upd = self.update_state.clone();
-        for pet in &mut self.pets {
-            pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+        for i in 0..self.pets.len() {
+            self.render_pet(i);
         }
     }
 
@@ -500,13 +636,9 @@ impl AppState {
     }
 
     fn redraw_open_menus(&mut self) {
-        let count = self.prefs.pet_count;
-        let size = self.prefs.pet_size;
-        let auto = self.autostart_enabled;
-        let upd = self.update_state.clone();
-        for pet in &mut self.pets {
-            if pet.menu.open {
-                pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+        for i in 0..self.pets.len() {
+            if self.pets[i].menu.open {
+                self.render_pet(i);
             }
         }
     }
@@ -576,10 +708,33 @@ impl AppState {
             }
         }
 
-        let count = self.prefs.pet_count;
-        let size = self.prefs.pet_size;
-        let auto = self.autostart_enabled;
-        let upd = self.update_state.clone();
+        // 0. Tick Pomodoro / Focus Timer
+        let (focus_sec_changed, focus_transition) = self.focus.tick(now);
+        match focus_transition {
+            FocusTransition::WorkCompletedStartBreak => {
+                let today = sfx::local_date_string();
+                let _ = self.prefs.record_focus_completed(&today);
+                sfx::play(SfxKind::FocusDone, self.prefs.sfx_enabled);
+                for i in 0..self.pets.len() {
+                    self.pets[i].behavior.celebrate_focus_break();
+                    self.render_pet(i);
+                }
+            }
+            FocusTransition::BreakCompleted => {
+                sfx::play(SfxKind::Greet, self.prefs.sfx_enabled);
+                self.sync_focus_mode();
+            }
+            FocusTransition::None if focus_sec_changed => {
+                for i in 0..self.pets.len() {
+                    if self.pets[i].slot == 1 || self.pets[i].menu.open {
+                        self.render_pet(i);
+                    }
+                }
+            }
+            FocusTransition::None => {}
+        }
+
+        let sfx_on = self.prefs.sfx_enabled;
         let own_pid = self.own_pid;
 
         // 1. Validate perched host windows for pets AND active toy (ride along when moved, fall when closed/minimized/covered)
@@ -592,29 +747,29 @@ impl AppState {
             && now.duration_since(self.last_perch_check) >= Duration::from_millis(55);
         if should_check_perch {
             self.last_perch_check = now;
-            for pet in &mut self.pets {
-                let Some(raw_hwnd) = pet.behavior.perch_hwnd else {
+            for i in 0..self.pets.len() {
+                let Some(raw_hwnd) = self.pets[i].behavior.perch_hwnd else {
                     continue;
                 };
                 let target_hwnd = raw_hwnd as HWND;
                 let host_wa = query_work_area_for_hwnd(target_hwnd);
-                let pw = pet.phys_w();
-                let ph = pet.phys_h();
-                let dpi = pet.dpi_scale;
-                let pet_cx = pet.behavior.pos_x.round() as i32 + pw / 2;
+                let pw = self.pets[i].phys_w();
+                let ph = self.pets[i].phys_h();
+                let dpi = self.pets[i].dpi_scale;
+                let pet_cx = self.pets[i].behavior.pos_x.round() as i32 + pw / 2;
 
                 if let Some(surf) =
                     surfaces::validate_perch(target_hwnd, pet_cx, own_pid, host_wa, dpi)
                 {
-                    if pet
+                    if self.pets[i]
                         .behavior
                         .follow_perch_move(surf.left, surf.top, surf.right, pw, ph, dpi)
                     {
-                        pet.move_window_only(true);
+                        self.pets[i].move_window_only(true);
                     }
                 } else {
-                    pet.behavior.detach_perch_and_fall(dpi);
-                    pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                    self.pets[i].behavior.detach_perch_and_fall(dpi);
+                    self.render_pet(i);
                 }
             }
 
@@ -638,43 +793,92 @@ impl AppState {
             }
         }
 
-        // 2. Tick individual pet animations, movement, and mid-fall window landing
-        for pet in &mut self.pets {
+        // 1b. Gentle mouse curiosity + private zero-keylogger Typing Buddy detector (~180ms)
+        let mut cursor_opt: Option<(f64, f64)> = None;
+        let mut user_is_typing = false;
+        if now.duration_since(self.last_curiosity_check) >= Duration::from_millis(180) {
+            self.last_curiosity_check = now;
+            let (cx, cy) = get_cursor_screen();
+            cursor_opt = Some((cx as f64, cy as f64));
+
+            let input_tick = get_last_input_tick();
+            let cursor_moved = (cx, cy) != self.last_cursor_for_typing;
+            let any_dragging = self.pets.iter().any(|p| p.is_dragging);
+            if self.prefs.typing_buddy_enabled
+                && input_tick != self.last_input_dw_time
+                && !cursor_moved
+                && !any_dragging
+            {
+                user_is_typing = true;
+            }
+            self.last_input_dw_time = input_tick;
+            self.last_cursor_for_typing = (cx, cy);
+        }
+
+        // 2. Tick individual pet animations, movement, curiosity, typing buddy, parade & landing
+        let mut parade_leaders: Vec<(usize, f64, Direction, f64, f64)> = Vec::new();
+        for i in 0..self.pets.len() {
             let mut redraw = false;
 
-            // Fire deferred single-click happy reaction once double-click window passes
-            if let Some(fire_at) = pet.pending_single_click {
+            if let Some(fire_at) = self.pets[i].pending_single_click {
                 if now >= fire_at {
-                    pet.pending_single_click = None;
-                    if pet.behavior.handle_pet_click() {
+                    self.pets[i].pending_single_click = None;
+                    if self.pets[i].behavior.handle_pet_click() {
+                        sfx::play(SfxKind::Pet, sfx_on);
                         redraw = true;
                     }
                 }
             }
 
-            let wa = query_work_area_for_hwnd(pet.hwnd);
-            let pw = pet.phys_w();
-            let ph = pet.phys_h();
-            let dpi = pet.dpi_scale;
-            let (anim_redraw, moved, falling_prev_foot_y) =
-                pet.behavior
-                    .tick(now, dt, &mut self.assets, wa, pw, ph, dpi);
+            let hwnd = self.pets[i].hwnd;
+            let single_wa = query_work_area_for_hwnd(hwnd);
+            let roam_wa = query_roam_work_area_for_hwnd(hwnd);
+            let pw = self.pets[i].phys_w();
+            let ph = self.pets[i].phys_h();
+            let dpi = self.pets[i].dpi_scale;
+
+            if let Some((mx, my)) = cursor_opt {
+                if self.pets[i].behavior.observe_cursor(mx, my, pw, ph, dpi, now) {
+                    redraw = true;
+                }
+            }
+            if user_is_typing && self.pets[i].behavior.on_user_typing(now) {
+                redraw = true;
+            }
+
+            let size = self.prefs.pet_size;
+            let outcome = self.pets[i]
+                .behavior
+                .tick(now, dt, &mut self.assets, roam_wa, pw, ph, size, dpi);
+
+            if outcome.bounced {
+                sfx::play(SfxKind::Bounce, sfx_on);
+            }
+            if outcome.started_walk && self.pets.len() >= 2 && self.active_toy.is_none() {
+                parade_leaders.push((
+                    i,
+                    self.pets[i].behavior.pos_x,
+                    self.pets[i].behavior.direction,
+                    self.pets[i].behavior.walk_target_x,
+                    dpi,
+                ));
+            }
 
             let mut landed_on_window = false;
-            if let Some(prev_foot_y) = falling_prev_foot_y {
-                if pet.behavior.state == BehaviorState::Falling {
-                    let new_foot_y = pet.behavior.pos_y.round() as i32 + ph;
-                    let pet_cx = pet.behavior.pos_x.round() as i32 + pw / 2;
-                    let windows = surfaces::enumerate_app_windows(own_pid, wa, dpi);
+            if let Some(prev_foot_y) = outcome.falling_prev_foot_y {
+                if self.pets[i].behavior.state == BehaviorState::Falling {
+                    let new_foot_y = self.pets[i].behavior.pos_y.round() as i32 + ph;
+                    let pet_cx = self.pets[i].behavior.pos_x.round() as i32 + pw / 2;
+                    let windows = surfaces::enumerate_app_windows(own_pid, single_wa, dpi);
                     if let Some(surf) = surfaces::find_landing_surface(
                         &windows,
-                        wa,
+                        single_wa,
                         pet_cx,
                         prev_foot_y - 2,
                         new_foot_y + 2,
                         dpi,
                     ) {
-                        pet.behavior.attach_perch(
+                        self.pets[i].behavior.attach_perch(
                             surf.hwnd as isize,
                             surf.left,
                             surf.top,
@@ -689,13 +893,46 @@ impl AppState {
                 }
             }
 
-            if redraw || anim_redraw {
-                pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+            if redraw || outcome.redraw {
+                self.render_pet(i);
                 if landed_on_window {
-                    pet.move_window_only(true);
+                    self.pets[i].move_window_only(true);
                 }
-            } else if moved {
-                pet.move_window_only(false);
+            } else if outcome.moved {
+                self.pets[i].move_window_only(false);
+            }
+        }
+
+        // 2b. Cozy Follow-the-Leader Parade: nearby idle/sitting pets occasionally trail a walking buddy!
+        for (leader_idx, leader_x, leader_dir, leader_target_x, leader_dpi) in parade_leaders {
+            let mut joined = 0usize;
+            for j in 0..self.pets.len() {
+                if j == leader_idx || joined >= 3 {
+                    continue;
+                }
+                if (self.pets[j].behavior.pos_x - leader_x).abs() > 260.0 * leader_dpi {
+                    continue;
+                }
+                if fastrand::f64() < 0.34 {
+                    let hwnd_j = self.pets[j].hwnd;
+                    let roam_wa = query_roam_work_area_for_hwnd(hwnd_j);
+                    let pw = self.pets[j].phys_w();
+                    let dpi = self.pets[j].dpi_scale;
+                    let trail = (joined as f64 + 1.0) * 54.0 * dpi;
+                    let size = self.prefs.pet_size;
+                    if self.pets[j].behavior.join_parade_walk(
+                        leader_target_x,
+                        leader_dir,
+                        trail,
+                        roam_wa,
+                        pw,
+                        size,
+                        dpi,
+                    ) {
+                        self.render_pet(j);
+                        joined += 1;
+                    }
+                }
             }
         }
 
@@ -717,52 +954,50 @@ impl AppState {
 
         if toy_expired {
             self.active_toy = None;
-            for pet in &mut self.pets {
-                if pet.behavior.state == BehaviorState::Chasing {
-                    pet.behavior.stop_chasing_to_idle();
-                    pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+            for i in 0..self.pets.len() {
+                if self.pets[i].behavior.state == BehaviorState::Chasing {
+                    self.pets[i].behavior.stop_chasing_to_idle();
+                    self.render_pet(i);
                 }
             }
         } else if let Some((toy_cx, toy_grounded, near_floor, toy_perch_hwnd)) = toy_snapshot {
-            // If snack landed on the taskbar and ALL pets are currently perched on windows,
-            // let a perched pet hop off eagerly to go eat/catch it!
             if toy_grounded
                 && toy_perch_hwnd.is_none()
                 && !self.pets.is_empty()
                 && self.pets.iter().all(|p| p.behavior.perch_hwnd.is_some())
             {
-                for pet in &mut self.pets {
-                    let pet_dpi = pet.dpi_scale;
-                    pet.behavior.detach_perch_and_fall(pet_dpi);
-                    pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                for i in 0..self.pets.len() {
+                    let pet_dpi = self.pets[i].dpi_scale;
+                    self.pets[i].behavior.detach_perch_and_fall(pet_dpi);
+                    self.render_pet(i);
                 }
             }
 
             if toy_grounded || (toy_perch_hwnd.is_none() && near_floor) {
                 let mut winner: Option<(usize, f64)> = None;
-                for (i, pet) in self.pets.iter_mut().enumerate() {
-                    if !pet.behavior.can_chase_surface(toy_perch_hwnd) {
-                        if pet.behavior.state == BehaviorState::Chasing {
-                            pet.behavior.stop_chasing_to_idle();
-                            pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                for i in 0..self.pets.len() {
+                    if !self.pets[i].behavior.can_chase_surface(toy_perch_hwnd) {
+                        if self.pets[i].behavior.state == BehaviorState::Chasing {
+                            self.pets[i].behavior.stop_chasing_to_idle();
+                            self.render_pet(i);
                         }
                         continue;
                     }
-                    let pw = pet.phys_w() as f64;
+                    let pw = self.pets[i].phys_w() as f64;
                     let mut target_win_x = toy_cx - pw * 0.5;
-                    if let Some((pl, pr)) = pet.behavior.perch_bounds {
-                        let inset = (10.0 * pet.dpi_scale).round();
+                    if let Some((pl, pr)) = self.pets[i].behavior.perch_bounds {
+                        let inset = (10.0 * self.pets[i].dpi_scale).round();
                         let lo = (pl as f64 + inset) - pw * 0.5;
                         let hi = ((pr as f64 - inset) - pw * 0.5).max(lo);
                         target_win_x = target_win_x.clamp(lo, hi);
                     }
-                    if pet.behavior.set_chase_target(target_win_x) {
-                        pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                    if self.pets[i].behavior.set_chase_target(target_win_x) {
+                        self.render_pet(i);
                     }
                     if toy_grounded {
-                        let pet_cx = pet.behavior.pos_x + pw * 0.5;
+                        let pet_cx = self.pets[i].behavior.pos_x + pw * 0.5;
                         let dist = (pet_cx - toy_cx).abs();
-                        if dist <= 28.0 * pet.dpi_scale {
+                        if dist <= 28.0 * self.pets[i].dpi_scale {
                             if winner.map_or(true, |(_, best)| dist < best) {
                                 winner = Some((i, dist));
                             }
@@ -772,13 +1007,14 @@ impl AppState {
 
                 if let Some((winner_idx, _)) = winner {
                     self.active_toy = None;
-                    for (i, pet) in self.pets.iter_mut().enumerate() {
+                    sfx::play(SfxKind::Catch, sfx_on);
+                    for i in 0..self.pets.len() {
                         if i == winner_idx {
-                            pet.behavior.finish_chase_catch(true);
-                            pet.render_and_present(&mut self.assets, count, size, auto, &upd);
-                        } else if pet.behavior.state == BehaviorState::Chasing {
-                            pet.behavior.finish_chase_catch(false);
-                            pet.render_and_present(&mut self.assets, count, size, auto, &upd);
+                            self.pets[i].behavior.finish_chase_catch(true);
+                            self.render_pet(i);
+                        } else if self.pets[i].behavior.state == BehaviorState::Chasing {
+                            self.pets[i].behavior.finish_chase_catch(false);
+                            self.render_pet(i);
                         }
                     }
                 }
@@ -818,16 +1054,15 @@ impl AppState {
 
             if let Some((left_idx, right_idx)) = greet_pair {
                 let do_jump = fastrand::f64() < 0.35;
+                sfx::play(SfxKind::Greet, sfx_on);
                 self.pets[left_idx]
                     .behavior
                     .trigger_social_greet(Direction::Right, do_jump);
                 self.pets[right_idx]
                     .behavior
                     .trigger_social_greet(Direction::Left, do_jump);
-                self.pets[left_idx]
-                    .render_and_present(&mut self.assets, count, size, auto, &upd);
-                self.pets[right_idx]
-                    .render_and_present(&mut self.assets, count, size, auto, &upd);
+                self.render_pet(left_idx);
+                self.render_pet(right_idx);
             }
         }
 
@@ -863,28 +1098,24 @@ fn set_pets_visible_safe(visible: bool) {
             app.active_toy = None;
         }
 
-        let count = app.prefs.pet_count;
-        let size = app.prefs.pet_size;
-        let auto = app.autostart_enabled;
-        let upd = app.update_state.clone();
         let mut out = Vec::with_capacity(app.pets.len());
 
-        for pet in &mut app.pets {
+        for i in 0..app.pets.len() {
             if !visible {
-                pet.behavior.stop_chasing_to_idle();
+                app.pets[i].behavior.stop_chasing_to_idle();
             }
-            if !visible && pet.menu.close() {
-                pet.behavior.set_menu_open(false);
-                pet.render_and_present(&mut app.assets, count, size, auto, &upd);
+            if !visible && app.pets[i].menu.close() {
+                app.pets[i].behavior.set_menu_open(false);
+                app.render_pet(i);
             } else if visible {
-                pet.render_and_present(&mut app.assets, count, size, auto, &upd);
+                app.render_pet(i);
             }
             out.push((
-                pet.hwnd,
-                pet.behavior.pos_x.round() as i32,
-                pet.behavior.pos_y.round() as i32,
-                pet.phys_w(),
-                pet.phys_h(),
+                app.pets[i].hwnd,
+                app.pets[i].behavior.pos_x.round() as i32,
+                app.pets[i].behavior.pos_y.round() as i32,
+                app.pets[i].phys_w(),
+                app.pets[i].phys_h(),
             ));
         }
         app.update_timer_cadence();
@@ -909,30 +1140,25 @@ fn reset_positions_safe() {
     set_pets_visible_safe(true);
     let moves: Vec<(HWND, i32, i32, i32, i32)> = with_app(|app| {
         let wa = query_primary_work_area();
-        let count = app.prefs.pet_count;
-        let size = app.prefs.pet_size;
-        let auto = app.autostart_enabled;
-        let upd = app.update_state.clone();
         let mut out = Vec::with_capacity(app.pets.len());
 
-        for pet in &mut app.pets {
-            let pw = pet.phys_w();
-            let ph = pet.phys_h();
+        for i in 0..app.pets.len() {
+            let pw = app.pets[i].phys_w();
+            let ph = app.pets[i].phys_h();
+            let dpi = app.pets[i].dpi_scale;
+            let size = app.prefs.pet_size;
             let centered_x = wa.left + (wa.width() - pw) / 2;
-            let max_x = (wa.right - pw).max(wa.left);
+            let (min_x, max_x) = screen_walk_bounds(wa, pw, size, dpi);
             let floor_y = (wa.bottom - ph).max(wa.top);
-            let offset_logical: f64 = match pet.slot {
-                2 => -175.0,
-                3 => 175.0,
-                _ => 0.0,
-            };
-            let target_x =
-                (centered_x + (offset_logical * pet.dpi_scale).round() as i32).clamp(wa.left, max_x);
-            pet.behavior.set_position(target_x, floor_y);
-            pet.behavior
-                .handle_drag_end(wa, pw, ph, pet.dpi_scale);
-            pet.render_and_present(&mut app.assets, count, size, auto, &upd);
-            out.push((pet.hwnd, target_x, floor_y, pw, ph));
+            let offset_logical = slot_spawn_offset_logical(app.pets[i].slot);
+            let target_x = (centered_x + (offset_logical * dpi).round() as i32)
+                .clamp(min_x.round() as i32, max_x.round() as i32);
+            app.pets[i].behavior.set_position(target_x, floor_y);
+            app.pets[i]
+                .behavior
+                .handle_drag_end(wa, pw, ph, size, dpi, 0.0, 0.0);
+            app.render_pet(i);
+            out.push((app.pets[i].hwnd, target_x, floor_y, pw, ph));
         }
         app.update_timer_cadence();
         out
@@ -963,11 +1189,30 @@ fn apply_pet_count_safe(desired: u8) {
         spawn_slot_safe(slot, true);
     }
 
-    with_app(|app| {
+    let open_menu_hwnd: Option<HWND> = with_app(|app| {
         app.prune_unused_assets();
         app.redraw_open_menus();
         app.update_timer_cadence();
-    });
+        app.pets.iter().find(|p| p.menu.open).map(|p| p.hwnd)
+    })
+    .flatten();
+
+    // Keep the pet window with an open Settings menu above newly spawned buddies
+    // so rapid clicks on [+] / [-] are never intercepted by a falling companion.
+    if let Some(menu_hwnd) = open_menu_hwnd {
+        unsafe {
+            SetWindowPos(
+                menu_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            SetForegroundWindow(menu_hwnd);
+        }
+    }
 }
 
 fn spawn_slot_safe(slot: u8, drop_in: bool) {
@@ -1018,34 +1263,32 @@ fn spawn_slot_safe(slot: u8, drop_in: bool) {
 
         let wa = query_work_area_for_hwnd(hwnd);
         let centered_x = wa.left + (wa.width() - pw) / 2;
-        let max_x = (wa.right - pw).max(wa.left);
+        let (min_x, max_x) = screen_walk_bounds(wa, pw, app.prefs.pet_size, dpi_scale);
         let floor_y = (wa.bottom - ph).max(wa.top);
 
-        let offset_logical: f64 = match slot {
-            2 => -175.0,
-            3 => 175.0,
-            _ => 0.0,
-        };
-        let target_x =
-            (centered_x + (offset_logical * dpi_scale).round() as i32).clamp(wa.left, max_x);
+        let offset_logical = slot_spawn_offset_logical(slot);
+        let target_x = (centered_x + (offset_logical * dpi_scale).round() as i32)
+            .clamp(min_x.round() as i32, max_x.round() as i32);
+        let drop_height = 110.0 + ((slot.saturating_sub(1) % 4) as f64) * 26.0;
         let target_y = if drop_in && slot > 1 {
-            (floor_y - (115.0 * dpi_scale).round() as i32).clamp(wa.top, floor_y)
+            (floor_y - (drop_height * dpi_scale).round() as i32).clamp(wa.top, floor_y)
         } else {
             floor_y
         };
 
         let character = app.prefs.character_for_slot(slot);
-        let direction = if slot == 2 {
+        let direction = if slot % 2 == 0 {
             Direction::Left
         } else {
             Direction::Right
         };
         let mut behavior = PetBehavior::new(character, direction, target_x, target_y);
+        behavior.focus_working = app.focus.is_working();
         if drop_in && slot > 1 {
             behavior.start_drop_if_airborne(wa, ph, dpi_scale);
         }
 
-        let mut pet = PetInstance {
+        let pet = PetInstance {
             slot,
             hwnd,
             dpi_scale,
@@ -1054,17 +1297,16 @@ fn spawn_slot_safe(slot: u8, drop_in: bool) {
             menu: PetMenuState::default(),
             pending_press: None,
             is_dragging: false,
+            drag_last_sample: None,
+            drag_vel: (0.0, 0.0),
             last_click_at: None,
             pending_single_click: None,
             tracking_mouse: false,
         };
 
-        let count = app.prefs.pet_count;
-        let size = app.prefs.pet_size;
-        let auto = app.autostart_enabled;
-        let upd = app.update_state.clone();
-        pet.render_and_present(&mut app.assets, count, size, auto, &upd);
         app.pets.push(pet);
+        let new_idx = app.pets.len() - 1;
+        app.render_pet(new_idx);
         app.prune_unused_assets();
         app.update_timer_cadence();
         (target_x, target_y, pw, ph)
@@ -1123,6 +1365,75 @@ fn query_work_area_for_hwnd(hwnd: HWND) -> WorkArea {
         }
     }
     query_primary_work_area()
+}
+
+/// Merges horizontally contiguous monitors whose taskbar floor aligns (Multi-Monitor Roaming!).
+fn query_roam_work_area_for_hwnd(hwnd: HWND) -> WorkArea {
+    let base = query_work_area_for_hwnd(hwnd);
+    let mut rects: Vec<WorkArea> = Vec::with_capacity(4);
+    unsafe extern "system" fn enum_mon_cb(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rc: *mut RECT,
+        lparam: LPARAM,
+    ) -> i32 {
+        let out = &mut *(lparam as *mut Vec<WorkArea>);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(hmon, &mut mi) != 0 {
+            out.push(WorkArea {
+                left: mi.rcWork.left,
+                top: mi.rcWork.top,
+                right: mi.rcWork.right,
+                bottom: mi.rcWork.bottom,
+            });
+        }
+        1
+    }
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(enum_mon_cb),
+            (&mut rects as *mut Vec<WorkArea>) as LPARAM,
+        );
+    }
+    let mut merged = base;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &r in &rects {
+            if (r.bottom - base.bottom).abs() <= 64 {
+                let adjacent = r.left <= merged.right + 16 && r.right >= merged.left - 16;
+                if adjacent {
+                    let nl = merged.left.min(r.left);
+                    let nr = merged.right.max(r.right);
+                    let nt = merged.top.max(r.top);
+                    if nl != merged.left || nr != merged.right || nt != merged.top {
+                        merged.left = nl;
+                        merged.right = nr;
+                        merged.top = nt;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    merged
+}
+
+fn get_last_input_tick() -> u32 {
+    unsafe {
+        let mut lii = LASTINPUTINFO {
+            cbSize: size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if GetLastInputInfo(&mut lii) != 0 {
+            lii.dwTime
+        } else {
+            0
+        }
+    }
 }
 
 fn query_work_area_for_point(x: i32, y: i32) -> WorkArea {
@@ -1226,6 +1537,7 @@ fn launch_aimed_toy_safe(
     let wa = query_work_area_for_point(start_cx, start_cy);
     let new_toy = TossedToy::spawn_thrown(hinstance, kind, wa, start_cx, start_cy, vel_x, vel_y, dpi);
     with_app(|app| {
+        sfx::play(SfxKind::Bounce, app.prefs.sfx_enabled);
         app.active_toy = new_toy;
         app.last_tick = Instant::now();
         app.update_timer_cadence();
@@ -1342,28 +1654,48 @@ fn finish_pet_drag(app: &mut AppState, idx: usize) {
     let pw = app.pets[idx].phys_w();
     let ph = app.pets[idx].phys_h();
     let dpi = app.pets[idx].dpi_scale;
+    let (vx, vy) = app.pets[idx].drag_vel;
+    app.pets[idx].drag_last_sample = None;
+    app.pets[idx].drag_vel = (0.0, 0.0);
+
+    let roam_wa = query_roam_work_area_for_hwnd(hwnd);
     let pet_cx = app.pets[idx].behavior.pos_x.round() as i32 + pw / 2;
     let foot_y = app.pets[idx].behavior.pos_y.round() as i32 + ph;
+    let is_strong_fling = vx.abs() > 140.0 * dpi || vy < -120.0 * dpi;
 
     let windows = surfaces::enumerate_app_windows(app.own_pid, wa, dpi);
     let snap_up = (26.0 * dpi).round() as i32;
     let snap_down = (22.0 * dpi).round() as i32;
 
-    if let Some(surf) =
-        surfaces::find_landing_surface(&windows, wa, pet_cx, foot_y - snap_up, foot_y + snap_down, dpi)
-    {
-        app.pets[idx].behavior.attach_perch(
-            surf.hwnd as isize,
-            surf.left,
-            surf.top,
-            surf.right,
-            pw,
-            ph,
+    if !is_strong_fling {
+        if let Some(surf) = surfaces::find_landing_surface(
+            &windows,
+            wa,
+            pet_cx,
+            foot_y - snap_up,
+            foot_y + snap_down,
             dpi,
-        );
-    } else {
-        app.pets[idx].behavior.handle_drag_end(wa, pw, ph, dpi);
+        ) {
+            app.pets[idx].behavior.attach_perch(
+                surf.hwnd as isize,
+                surf.left,
+                surf.top,
+                surf.right,
+                pw,
+                ph,
+                dpi,
+            );
+            app.render_pet(idx);
+            app.pets[idx].move_window_only(true);
+            app.update_timer_cadence();
+            return;
+        }
     }
+
+    let size = app.prefs.pet_size;
+    app.pets[idx]
+        .behavior
+        .handle_drag_end(roam_wa, pw, ph, size, dpi, vx, vy);
 
     app.render_pet(idx);
     app.pets[idx].move_window_only(true);
@@ -1376,12 +1708,16 @@ fn handle_menu_action(
     action: MenuAction,
 ) -> Option<DeferredMenuAction> {
     match action {
-        MenuAction::SelectPack(pack) => {
-            if app.pets[idx].menu.active_pack != pack {
-                app.pets[idx].menu.active_pack = pack;
-                app.pets[idx].menu.hovered = None;
-                app.render_pet(idx);
-            }
+        MenuAction::PrevPack => {
+            app.pets[idx].menu.active_pack = app.pets[idx].menu.active_pack.prev();
+            app.pets[idx].menu.hovered = None;
+            app.render_pet(idx);
+            None
+        }
+        MenuAction::NextPack => {
+            app.pets[idx].menu.active_pack = app.pets[idx].menu.active_pack.next();
+            app.pets[idx].menu.hovered = None;
+            app.render_pet(idx);
             None
         }
         MenuAction::SelectCharacter(ch_id) => {
@@ -1391,9 +1727,16 @@ fn handle_menu_action(
 
             app.pets[idx].menu.close();
             app.pets[idx].behavior.switch_character(ch_id);
+            sfx::play(SfxKind::Pet, app.prefs.sfx_enabled);
             app.render_pet(idx);
             app.prune_unused_assets();
             app.update_timer_cadence();
+            None
+        }
+        MenuAction::CallAllPets => {
+            let anchor_cx =
+                app.pets[idx].behavior.pos_x + app.pets[idx].phys_w() as f64 * 0.5;
+            app.call_all_pets(anchor_cx);
             None
         }
         MenuAction::OpenToys => {
@@ -1422,9 +1765,52 @@ fn handle_menu_action(
             app.render_pet(idx);
             None
         }
-        MenuAction::SetPetCount(next_count) => Some(DeferredMenuAction::SetPetCount(next_count)),
+        MenuAction::DecPetCount => {
+            if app.prefs.pet_count > 1 {
+                Some(DeferredMenuAction::SetPetCount(app.prefs.pet_count - 1))
+            } else {
+                None
+            }
+        }
+        MenuAction::IncPetCount => {
+            if app.prefs.pet_count < MAX_PET_COUNT {
+                Some(DeferredMenuAction::SetPetCount(app.prefs.pet_count + 1))
+            } else {
+                None
+            }
+        }
         MenuAction::SetPetSize(next_size) => {
             app.apply_pet_size(next_size);
+            None
+        }
+        MenuAction::OpenFocus => {
+            app.pets[idx].menu.view = MenuView::Focus;
+            app.pets[idx].menu.hovered = None;
+            app.render_pet(idx);
+            None
+        }
+        MenuAction::ToggleSfx => {
+            app.toggle_sfx();
+            None
+        }
+        MenuAction::ToggleTypingBuddy => {
+            app.toggle_typing_buddy();
+            None
+        }
+        MenuAction::StartFocus(mins) => {
+            app.focus.start_work(mins);
+            app.pets[idx].menu.close();
+            app.pets[idx].behavior.set_menu_open(false);
+            app.sync_focus_mode();
+            app.update_timer_cadence();
+            None
+        }
+        MenuAction::StopFocus => {
+            if app.focus.phase != FocusPhase::Off {
+                app.focus.stop();
+                app.sync_focus_mode();
+                app.update_timer_cadence();
+            }
             None
         }
         MenuAction::ToggleAutostart => {
@@ -1520,6 +1906,13 @@ fn handle_tray_command(owner_hwnd: HWND, cmd: TrayCommand) {
             let currently_visible = with_app(|app| app.pets_visible).unwrap_or(true);
             set_pets_visible_safe(!currently_visible);
         }
+        TrayCommand::CallAllPets => {
+            set_pets_visible_safe(true);
+            with_app(|app| {
+                let (cx, _) = get_cursor_screen();
+                app.call_all_pets(cx as f64);
+            });
+        }
         TrayCommand::ResetPositions => {
             reset_positions_safe();
         }
@@ -1532,6 +1925,25 @@ fn handle_tray_command(owner_hwnd: HWND, cmd: TrayCommand) {
         }
         TrayCommand::SetPetSize(size) => {
             with_app(|app| app.apply_pet_size(size));
+        }
+        TrayCommand::StartFocus(mins) => {
+            set_pets_visible_safe(true);
+            with_app(|app| {
+                app.focus.start_work(mins);
+                app.sync_focus_mode();
+            });
+        }
+        TrayCommand::StopFocus => {
+            with_app(|app| {
+                app.focus.stop();
+                app.sync_focus_mode();
+            });
+        }
+        TrayCommand::ToggleSfx => {
+            with_app(|app| app.toggle_sfx());
+        }
+        TrayCommand::ToggleTypingBuddy => {
+            with_app(|app| app.toggle_typing_buddy());
         }
         TrayCommand::ToggleAutostart => {
             with_app(|app| app.toggle_autostart());
@@ -1585,14 +1997,29 @@ unsafe extern "system" fn wnd_proc(
                             app.pets_visible,
                             app.prefs.pet_count,
                             app.prefs.pet_size,
+                            app.prefs.sfx_enabled,
+                            app.prefs.typing_buddy_enabled,
+                            app.tray_focus_label(),
+                            app.today_focus_streak(),
                             app.autostart_enabled,
                             app.update_state.clone(),
                         )
                     });
-                    if let Some((vis, count, size, auto, upd)) = snap {
-                        if let Some(cmd) =
-                            tray::show_context_menu(hwnd, vis, count, size, auto, &upd)
-                        {
+                    if let Some((vis, count, size, sfx_on, typ_on, focus_lbl, streak, auto, upd)) =
+                        snap
+                    {
+                        if let Some(cmd) = tray::show_context_menu(
+                            hwnd,
+                            vis,
+                            count,
+                            size,
+                            sfx_on,
+                            typ_on,
+                            &focus_lbl,
+                            streak,
+                            auto,
+                            &upd,
+                        ) {
                             handle_tray_command(hwnd, cmd);
                         }
                     }
@@ -1686,6 +2113,19 @@ unsafe extern "system" fn wnd_proc(
 
                 if app.pets[idx].is_dragging {
                     let cursor = get_cursor_screen();
+                    let now = Instant::now();
+                    if let Some((px, py, pt)) = app.pets[idx].drag_last_sample {
+                        let dt = now.duration_since(pt).as_secs_f64();
+                        if dt >= 0.004 && dt <= 0.15 {
+                            let ivx = (cursor.0 - px) as f64 / dt;
+                            let ivy = (cursor.1 - py) as f64 / dt;
+                            let (ovx, ovy) = app.pets[idx].drag_vel;
+                            app.pets[idx].drag_vel = (ovx * 0.45 + ivx * 0.55, ovy * 0.45 + ivy * 0.55);
+                        } else if dt > 0.15 {
+                            app.pets[idx].drag_vel = (0.0, 0.0);
+                        }
+                    }
+                    app.pets[idx].drag_last_sample = Some((cursor.0, cursor.1, now));
                     if let Some(ref press) = app.pets[idx].pending_press {
                         let tx = cursor.0 - press.grab_offset.0;
                         let ty = cursor.1 - press.grab_offset.1;
@@ -1704,6 +2144,8 @@ unsafe extern "system" fn wnd_proc(
                         let tx = cursor.0 - press.grab_offset.0;
                         let ty = cursor.1 - press.grab_offset.1;
                         app.pets[idx].is_dragging = true;
+                        app.pets[idx].drag_last_sample = Some((cursor.0, cursor.1, Instant::now()));
+                        app.pets[idx].drag_vel = (0.0, 0.0);
                         app.pets[idx].pending_single_click = None;
                         app.pets[idx].menu.close();
                         app.pets[idx].behavior.set_menu_open(false);
@@ -1782,6 +2224,7 @@ unsafe extern "system" fn wnd_proc(
                         app.pets[idx].last_click_at = None;
                         app.pets[idx].pending_single_click = None;
                         if app.pets[idx].behavior.handle_pet_double_click() {
+                            sfx::play(SfxKind::Jump, app.prefs.sfx_enabled);
                             app.render_pet(idx);
                         }
                     } else {
@@ -1825,6 +2268,11 @@ unsafe extern "system" fn wnd_proc(
                     app.pets[idx].behavior.set_menu_open(false);
                     app.render_pet(idx);
                     app.update_timer_cadence();
+                    return false;
+                }
+
+                // Ignore right-click menu while mid-climb so the pet never pauses floating on a wall
+                if app.pets[idx].behavior.state == BehaviorState::Climbing {
                     return false;
                 }
 

@@ -2,8 +2,6 @@ name: Build & Release (Windows + macOS)
 
 on:
   push:
-    branches:
-      - main
     tags:
       - "v*"
   workflow_dispatch:
@@ -22,7 +20,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -62,7 +60,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Setup Rust stable (arm64 + x86_64)
         uses: dtolnay/rust-toolchain@stable
@@ -109,7 +107,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
 
       - name: Download Windows artifacts
         uses: actions/download-artifact@v4
