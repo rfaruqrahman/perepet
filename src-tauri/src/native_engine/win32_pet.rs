@@ -2,11 +2,13 @@ use std::cell::RefCell;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT,
-    SIZE, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    POINT, RECT, SIZE, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
@@ -24,25 +26,31 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos,
-    GetMessageW, GetWindowRect, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, UpdateLayeredWindow, HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG,
-    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
-    ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP,
-    WM_SETCURSOR, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GetMessageW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UpdateLayeredWindow,
+    HCURSOR, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WA_INACTIVE, WM_ACTIVATE,
+    WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-
-const WM_MOUSELEAVE: u32 = 0x02A3;
 
 use super::assets::{
     AssetBank, CharacterId, Direction, PetSize, SPRITE_BOTTOM_MARGIN_PX, SPRITE_FRAME_SIZE,
     STAGE_HEIGHT, STAGE_WIDTH,
 };
+use super::autostart;
 use super::behavior::{BehaviorState, PetBehavior, WorkArea};
 use super::canvas::PremulBgraCanvas;
 use super::menu::{MenuAction, MenuSide, MenuView, PetMenuState};
 use super::prefs::AppPreferences;
+use super::tray::{self, TrayCommand, TrayIcon, WM_TRAY_ICON};
+use super::updater::{self, UpdateEvent, UpdateState};
+
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_SHOW_PETS: u32 = WM_APP + 2;
+const WM_UPDATE_EVENT: u32 = WM_APP + 3;
 
 const WINDOW_CLASS: &str = "KoorStudioPerepetWindow";
 const WINDOW_TITLE: &str = "Perepet";
@@ -202,6 +210,8 @@ impl PetInstance {
         assets: &mut AssetBank,
         pet_count: u8,
         pet_size: PetSize,
+        autostart_enabled: bool,
+        update_state: &UpdateState,
     ) {
         let total_scale = pet_size.scale() * self.dpi_scale;
         let pw = self.surface.width;
@@ -252,8 +262,15 @@ impl PetInstance {
 
         // 2. Draw right-click popup menu on top if open
         if self.menu.open {
-            self.menu
-                .render(&mut canvas, assets, character, pet_count, pet_size);
+            self.menu.render(
+                &mut canvas,
+                assets,
+                character,
+                pet_count,
+                pet_size,
+                autostart_enabled,
+                update_state,
+            );
         }
 
         let px = self.behavior.pos_x.round() as i32;
@@ -286,14 +303,24 @@ struct AppState {
     assets: AssetBank,
     prefs: AppPreferences,
     pets: Vec<PetInstance>,
+    tray: Option<TrayIcon>,
+    mutex_handle: HANDLE,
+    pets_visible: bool,
+    autostart_enabled: bool,
+    update_state: UpdateState,
+    update_status_clear_at: Option<Instant>,
+    update_tx: Sender<UpdateEvent>,
+    update_rx: Receiver<UpdateEvent>,
+    taskbar_created_msg: u32,
     last_tick: Instant,
     timer_interval_ms: u32,
 }
 
 impl AppState {
-    fn new(hinstance: HINSTANCE) -> Self {
+    fn new(hinstance: HINSTANCE, taskbar_created_msg: u32, mutex_handle: HANDLE) -> Self {
         let cursor_arrow = unsafe { LoadCursorW(null_mut(), IDC_ARROW) };
         let cursor_hand = unsafe { LoadCursorW(null_mut(), IDC_HAND) };
+        let (update_tx, update_rx) = mpsc::channel();
         Self {
             hinstance,
             class_wide: to_wide(WINDOW_CLASS),
@@ -303,6 +330,15 @@ impl AppState {
             assets: AssetBank::new(),
             prefs: AppPreferences::load(),
             pets: Vec::with_capacity(3),
+            tray: None,
+            mutex_handle,
+            pets_visible: true,
+            autostart_enabled: autostart::is_enabled(),
+            update_state: UpdateState::Idle,
+            update_status_clear_at: None,
+            update_tx,
+            update_rx,
+            taskbar_created_msg,
             last_tick: Instant::now(),
             timer_interval_ms: 50,
         }
@@ -314,6 +350,87 @@ impl AppState {
 
     fn primary_hwnd(&self) -> Option<HWND> {
         self.pets.iter().find(|p| p.slot == 1).map(|p| p.hwnd)
+    }
+
+    fn render_pet(&mut self, idx: usize) {
+        let count = self.prefs.pet_count;
+        let size = self.prefs.pet_size;
+        let auto = self.autostart_enabled;
+        let upd = self.update_state.clone();
+        self.pets[idx].render_and_present(&mut self.assets, count, size, auto, &upd);
+    }
+
+    fn trigger_update_check(&mut self, silent: bool) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading
+        ) {
+            return;
+        }
+        let Some(primary) = self.primary_hwnd() else {
+            return;
+        };
+        let primary_raw = primary as usize;
+        if !silent {
+            self.update_state = UpdateState::Checking;
+            self.update_status_clear_at = None;
+            self.redraw_open_menus();
+        }
+        let tx = self.update_tx.clone();
+        thread::spawn(move || {
+            let res = updater::check_for_update();
+            let _ = tx.send(UpdateEvent::CheckFinished(res));
+            unsafe {
+                PostMessageW(primary_raw as HWND, WM_UPDATE_EVENT, 0, 0);
+            }
+        });
+    }
+
+    fn trigger_update_download(&mut self) {
+        let UpdateState::Available {
+            download_url,
+            sha256,
+            ..
+        } = self.update_state.clone()
+        else {
+            return;
+        };
+        let Some(primary) = self.primary_hwnd() else {
+            return;
+        };
+        let primary_raw = primary as usize;
+        self.update_state = UpdateState::Downloading;
+        self.update_status_clear_at = None;
+        self.redraw_open_menus();
+        if let Some(ref mut tray) = self.tray {
+            tray.set_tooltip("Perepet - Downloading update...");
+        }
+
+        let tx = self.update_tx.clone();
+        thread::spawn(move || {
+            let res = updater::download_and_verify_update(&download_url, &sha256);
+            let _ = tx.send(UpdateEvent::DownloadReady(res));
+            unsafe {
+                PostMessageW(primary_raw as HWND, WM_UPDATE_EVENT, 0, 0);
+            }
+        });
+    }
+
+    fn handle_check_or_apply_update(&mut self) {
+        match self.update_state {
+            UpdateState::Available { .. } => self.trigger_update_download(),
+            UpdateState::Checking | UpdateState::Downloading => {}
+            _ => self.trigger_update_check(false),
+        }
+    }
+
+    fn release_mutex(&mut self) {
+        if !self.mutex_handle.is_null() {
+            unsafe {
+                CloseHandle(self.mutex_handle);
+            }
+            self.mutex_handle = null_mut();
+        }
     }
 
     fn take_excess_hwnds(&mut self, desired: u8) -> (u8, Vec<u8>, Vec<HWND>) {
@@ -347,17 +464,26 @@ impl AppState {
         self.prefs.save();
 
         let count = self.prefs.pet_count;
+        let auto = self.autostart_enabled;
+        let upd = self.update_state.clone();
         for pet in &mut self.pets {
-            pet.render_and_present(&mut self.assets, count, size);
+            pet.render_and_present(&mut self.assets, count, size, auto, &upd);
         }
+    }
+
+    fn toggle_autostart(&mut self) {
+        self.autostart_enabled = autostart::toggle();
+        self.redraw_open_menus();
     }
 
     fn redraw_open_menus(&mut self) {
         let count = self.prefs.pet_count;
         let size = self.prefs.pet_size;
+        let auto = self.autostart_enabled;
+        let upd = self.update_state.clone();
         for pet in &mut self.pets {
             if pet.menu.open {
-                pet.render_and_present(&mut self.assets, count, size);
+                pet.render_and_present(&mut self.assets, count, size, auto, &upd);
             }
         }
     }
@@ -371,6 +497,16 @@ impl AppState {
         let Some(primary) = self.primary_hwnd() else {
             return;
         };
+        if !self.pets_visible {
+            if self.timer_interval_ms != 0 {
+                self.timer_interval_ms = 0;
+                unsafe {
+                    KillTimer(primary, TICK_TIMER_ID);
+                }
+            }
+            return;
+        }
+
         let target_ms = if self.pets.iter().any(|p| {
             matches!(
                 p.behavior.state,
@@ -397,12 +533,28 @@ impl AppState {
     }
 
     fn tick_all(&mut self) {
+        if !self.pets_visible {
+            return;
+        }
         let now = Instant::now();
         let dt = now.duration_since(self.last_tick).as_secs_f64();
         self.last_tick = now;
 
+        // Clear transient "UP TO DATE!" / "UPDATE ERR" labels after a few seconds
+        if let Some(clear_at) = self.update_status_clear_at {
+            if now >= clear_at {
+                self.update_status_clear_at = None;
+                if matches!(self.update_state, UpdateState::UpToDate | UpdateState::Failed(_)) {
+                    self.update_state = UpdateState::Idle;
+                    self.redraw_open_menus();
+                }
+            }
+        }
+
         let count = self.prefs.pet_count;
         let size = self.prefs.pet_size;
+        let auto = self.autostart_enabled;
+        let upd = self.update_state.clone();
 
         for pet in &mut self.pets {
             let mut redraw = false;
@@ -426,7 +578,7 @@ impl AppState {
                     .tick(now, dt, &mut self.assets, wa, pw, ph, dpi);
 
             if redraw || anim_redraw {
-                pet.render_and_present(&mut self.assets, count, size);
+                pet.render_and_present(&mut self.assets, count, size, auto, &upd);
             } else if moved {
                 pet.move_window_only(false);
             }
@@ -447,6 +599,95 @@ fn with_app<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
         };
         borrow.as_mut().map(f)
     })
+}
+
+/// Shows or hides all pet windows cleanly outside any `APP` RefCell borrow.
+fn set_pets_visible_safe(visible: bool) {
+    let hwnds: Vec<(HWND, i32, i32, i32, i32)> = with_app(|app| {
+        if app.pets_visible == visible {
+            return Vec::new();
+        }
+        app.pets_visible = visible;
+        app.last_tick = Instant::now();
+
+        let count = app.prefs.pet_count;
+        let size = app.prefs.pet_size;
+        let auto = app.autostart_enabled;
+        let upd = app.update_state.clone();
+        let mut out = Vec::with_capacity(app.pets.len());
+
+        for pet in &mut app.pets {
+            if !visible && pet.menu.close() {
+                pet.behavior.set_menu_open(false);
+                pet.render_and_present(&mut app.assets, count, size, auto, &upd);
+            } else if visible {
+                pet.render_and_present(&mut app.assets, count, size, auto, &upd);
+            }
+            out.push((
+                pet.hwnd,
+                pet.behavior.pos_x.round() as i32,
+                pet.behavior.pos_y.round() as i32,
+                pet.phys_w(),
+                pet.phys_h(),
+            ));
+        }
+        app.update_timer_cadence();
+        out
+    })
+    .unwrap_or_default();
+
+    for (hwnd, x, y, pw, ph) in hwnds {
+        unsafe {
+            if visible {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                SetWindowPos(hwnd, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE);
+            } else {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+}
+
+/// Re-centers all active pets flush 0 px on top of the primary taskbar.
+fn reset_positions_safe() {
+    set_pets_visible_safe(true);
+    let moves: Vec<(HWND, i32, i32, i32, i32)> = with_app(|app| {
+        let wa = query_primary_work_area();
+        let count = app.prefs.pet_count;
+        let size = app.prefs.pet_size;
+        let auto = app.autostart_enabled;
+        let upd = app.update_state.clone();
+        let mut out = Vec::with_capacity(app.pets.len());
+
+        for pet in &mut app.pets {
+            let pw = pet.phys_w();
+            let ph = pet.phys_h();
+            let centered_x = wa.left + (wa.width() - pw) / 2;
+            let max_x = (wa.right - pw).max(wa.left);
+            let floor_y = (wa.bottom - ph).max(wa.top);
+            let offset_logical: f64 = match pet.slot {
+                2 => -175.0,
+                3 => 175.0,
+                _ => 0.0,
+            };
+            let target_x =
+                (centered_x + (offset_logical * pet.dpi_scale).round() as i32).clamp(wa.left, max_x);
+            pet.behavior.set_position(target_x, floor_y);
+            pet.behavior
+                .handle_drag_end(wa, pw, ph, pet.dpi_scale);
+            pet.render_and_present(&mut app.assets, count, size, auto, &upd);
+            out.push((pet.hwnd, target_x, floor_y, pw, ph));
+        }
+        app.update_timer_cadence();
+        out
+    })
+    .unwrap_or_default();
+
+    for (hwnd, x, y, pw, ph) in moves {
+        unsafe {
+            SetWindowPos(hwnd, HWND_TOPMOST, x, y, pw, ph, SWP_NOACTIVATE);
+        }
+    }
 }
 
 /// Executes Win32 window creation / destruction strictly outside any `APP` RefCell borrow
@@ -478,11 +719,16 @@ fn spawn_slot_safe(slot: u8, drop_in: bool) {
         if app.pets.iter().any(|p| p.slot == slot) {
             return None;
         }
-        Some((app.hinstance, app.class_wide.clone(), app.title_wide.clone()))
+        Some((
+            app.hinstance,
+            app.class_wide.clone(),
+            app.title_wide.clone(),
+            app.pets_visible,
+        ))
     })
     .flatten();
 
-    let Some((hinstance, class_wide, title_wide)) = prep else {
+    let Some((hinstance, class_wide, title_wide, pets_visible)) = prep else {
         return;
     };
 
@@ -559,7 +805,9 @@ fn spawn_slot_safe(slot: u8, drop_in: bool) {
 
         let count = app.prefs.pet_count;
         let size = app.prefs.pet_size;
-        pet.render_and_present(&mut app.assets, count, size);
+        let auto = app.autostart_enabled;
+        let upd = app.update_state.clone();
+        pet.render_and_present(&mut app.assets, count, size, auto, &upd);
         app.pets.push(pet);
         app.prune_unused_assets();
         app.update_timer_cadence();
@@ -568,7 +816,9 @@ fn spawn_slot_safe(slot: u8, drop_in: bool) {
 
     if let Some((target_x, target_y, pw, ph)) = placement {
         unsafe {
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if pets_visible {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
             SetWindowPos(
                 hwnd,
                 HWND_TOPMOST,
@@ -582,19 +832,8 @@ fn spawn_slot_safe(slot: u8, drop_in: bool) {
     }
 }
 
-fn query_work_area_for_hwnd(hwnd: HWND) -> WorkArea {
+fn query_primary_work_area() -> WorkArea {
     unsafe {
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = std::mem::zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as u32;
-        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
-            return WorkArea {
-                left: mi.rcWork.left,
-                top: mi.rcWork.top,
-                right: mi.rcWork.right,
-                bottom: mi.rcWork.bottom,
-            };
-        }
         let mut rc: RECT = std::mem::zeroed();
         if SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rc as *mut _ as *mut c_void, 0) != 0 {
             return WorkArea {
@@ -611,6 +850,23 @@ fn query_work_area_for_hwnd(hwnd: HWND) -> WorkArea {
         right: 1920,
         bottom: 1040,
     }
+}
+
+fn query_work_area_for_hwnd(hwnd: HWND) -> WorkArea {
+    unsafe {
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = std::mem::zeroed();
+        mi.cbSize = size_of::<MONITORINFO>() as u32;
+        if !hmon.is_null() && GetMonitorInfoW(hmon, &mut mi) != 0 {
+            return WorkArea {
+                left: mi.rcWork.left,
+                top: mi.rcWork.top,
+                right: mi.rcWork.right,
+                bottom: mi.rcWork.bottom,
+            };
+        }
+    }
+    query_primary_work_area()
 }
 
 fn get_cursor_screen() -> (i32, i32) {
@@ -636,34 +892,24 @@ fn handle_menu_action(app: &mut AppState, idx: usize, action: MenuAction) -> Opt
             app.prefs.set_character_for_slot(slot, ch_id);
             app.prefs.save();
 
-            let count = app.prefs.pet_count;
-            let size = app.prefs.pet_size;
-            {
-                let pet = &mut app.pets[idx];
-                pet.menu.close();
-                pet.behavior.switch_character(ch_id);
-                pet.render_and_present(&mut app.assets, count, size);
-            }
+            app.pets[idx].menu.close();
+            app.pets[idx].behavior.switch_character(ch_id);
+            app.render_pet(idx);
             app.prune_unused_assets();
             app.update_timer_cadence();
             None
         }
         MenuAction::OpenSettings => {
-            let count = app.prefs.pet_count;
-            let size = app.prefs.pet_size;
-            let pet = &mut app.pets[idx];
-            pet.menu.view = MenuView::Settings;
-            pet.menu.hovered = None;
-            pet.render_and_present(&mut app.assets, count, size);
+            app.autostart_enabled = autostart::is_enabled();
+            app.pets[idx].menu.view = MenuView::Settings;
+            app.pets[idx].menu.hovered = None;
+            app.render_pet(idx);
             None
         }
         MenuAction::BackToPets => {
-            let count = app.prefs.pet_count;
-            let size = app.prefs.pet_size;
-            let pet = &mut app.pets[idx];
-            pet.menu.view = MenuView::Pets;
-            pet.menu.hovered = None;
-            pet.render_and_present(&mut app.assets, count, size);
+            app.pets[idx].menu.view = MenuView::Pets;
+            app.pets[idx].menu.hovered = None;
+            app.render_pet(idx);
             None
         }
         MenuAction::SetPetCount(next_count) => Some(next_count),
@@ -671,6 +917,118 @@ fn handle_menu_action(app: &mut AppState, idx: usize, action: MenuAction) -> Opt
             app.apply_pet_size(next_size);
             None
         }
+        MenuAction::ToggleAutostart => {
+            app.toggle_autostart();
+            None
+        }
+        MenuAction::CheckOrApplyUpdate => {
+            app.handle_check_or_apply_update();
+            None
+        }
+    }
+}
+
+fn process_update_events(owner_hwnd: HWND) {
+    let mut staged_ready: Option<std::path::PathBuf> = None;
+
+    with_app(|app| {
+        while let Ok(evt) = app.update_rx.try_recv() {
+            match evt {
+                UpdateEvent::CheckFinished(Ok(Some(manifest))) => {
+                    let tip = format!("Perepet - Update v{} ready!", manifest.version);
+                    if let Some(ref mut tray) = app.tray {
+                        tray.set_tooltip(&tip);
+                    }
+                    app.update_state = UpdateState::Available {
+                        version: manifest.version,
+                        download_url: manifest.download_url,
+                        sha256: manifest.sha256,
+                        notes: manifest.notes,
+                    };
+                    app.update_status_clear_at = None;
+                    app.redraw_open_menus();
+                }
+                UpdateEvent::CheckFinished(Ok(None)) => {
+                    if matches!(app.update_state, UpdateState::Checking) {
+                        app.update_state = UpdateState::UpToDate;
+                        app.update_status_clear_at = Some(Instant::now() + Duration::from_secs(4));
+                        app.redraw_open_menus();
+                    }
+                }
+                UpdateEvent::CheckFinished(Err(err)) => {
+                    if matches!(app.update_state, UpdateState::Checking) {
+                        app.update_state = UpdateState::Failed(err);
+                        app.update_status_clear_at = Some(Instant::now() + Duration::from_secs(5));
+                        app.redraw_open_menus();
+                    }
+                }
+                UpdateEvent::DownloadReady(Ok(staged)) => {
+                    staged_ready = Some(staged);
+                }
+                UpdateEvent::DownloadReady(Err(err)) => {
+                    if let Some(ref mut tray) = app.tray {
+                        tray.set_tooltip("Perepet");
+                    }
+                    app.update_state = UpdateState::Failed(err);
+                    app.update_status_clear_at = Some(Instant::now() + Duration::from_secs(6));
+                    app.redraw_open_menus();
+                }
+            }
+        }
+    });
+
+    if let Some(staged_path) = staged_ready {
+        // Release single-instance mutex & remove tray icon BEFORE relaunching new binary!
+        with_app(|app| {
+            if let Some(mut tray) = app.tray.take() {
+                tray.remove();
+            }
+            app.release_mutex();
+        });
+
+        match updater::apply_staged_and_relaunch(&staged_path) {
+            Ok(()) => unsafe {
+                PostMessageW(owner_hwnd, WM_CLOSE, 0, 0);
+            },
+            Err(err) => {
+                with_app(|app| {
+                    if let Some(primary) = app.primary_hwnd() {
+                        app.tray = Some(TrayIcon::new(primary, app.hinstance));
+                    }
+                    app.update_state = UpdateState::Failed(err);
+                    app.update_status_clear_at = Some(Instant::now() + Duration::from_secs(6));
+                    app.redraw_open_menus();
+                });
+            }
+        }
+    }
+}
+
+fn handle_tray_command(owner_hwnd: HWND, cmd: TrayCommand) {
+    match cmd {
+        TrayCommand::ToggleVisible => {
+            let currently_visible = with_app(|app| app.pets_visible).unwrap_or(true);
+            set_pets_visible_safe(!currently_visible);
+        }
+        TrayCommand::ResetPositions => {
+            reset_positions_safe();
+        }
+        TrayCommand::SetPetCount(count) => {
+            set_pets_visible_safe(true);
+            apply_pet_count_safe(count);
+        }
+        TrayCommand::SetPetSize(size) => {
+            with_app(|app| app.apply_pet_size(size));
+        }
+        TrayCommand::ToggleAutostart => {
+            with_app(|app| app.toggle_autostart());
+        }
+        TrayCommand::CheckOrApplyUpdate => {
+            with_app(|app| app.handle_check_or_apply_update());
+        }
+        TrayCommand::Quit => unsafe {
+            PostMessageW(owner_hwnd, WM_CLOSE, 0, 0);
+        },
     }
 }
 
@@ -680,7 +1038,56 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Re-add System Tray icon cleanly if Windows Explorer restarts
+    let taskbar_msg = with_app(|app| app.taskbar_created_msg).unwrap_or(0);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        with_app(|app| {
+            if let Some(ref mut tray) = app.tray {
+                tray.add();
+            }
+        });
+        return 0;
+    }
+
     match msg {
+        WM_SHOW_PETS => {
+            set_pets_visible_safe(true);
+            0
+        }
+        WM_UPDATE_EVENT => {
+            process_update_events(hwnd);
+            0
+        }
+        WM_TRAY_ICON => {
+            let mouse_msg = (lparam as u32) & 0xFFFF;
+            match mouse_msg {
+                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                    let currently_visible = with_app(|app| app.pets_visible).unwrap_or(true);
+                    set_pets_visible_safe(!currently_visible);
+                }
+                WM_RBUTTONUP => {
+                    let snap = with_app(|app| {
+                        app.autostart_enabled = autostart::is_enabled();
+                        (
+                            app.pets_visible,
+                            app.prefs.pet_count,
+                            app.prefs.pet_size,
+                            app.autostart_enabled,
+                            app.update_state.clone(),
+                        )
+                    });
+                    if let Some((vis, count, size, auto, upd)) = snap {
+                        if let Some(cmd) =
+                            tray::show_context_menu(hwnd, vis, count, size, auto, &upd)
+                        {
+                            handle_tray_command(hwnd, cmd);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            0
+        }
         WM_TIMER => {
             if wparam == TICK_TIMER_ID {
                 with_app(|app| app.tick_all());
@@ -714,7 +1121,6 @@ unsafe extern "system" fn wnd_proc(
                     return None;
                 };
                 let size = app.prefs.pet_size;
-                let count = app.prefs.pet_count;
                 let dpi = app.pets[idx].dpi_scale;
                 let lx = lx_phys as f64 / dpi;
                 let ly = ly_phys as f64 / dpi;
@@ -728,10 +1134,9 @@ unsafe extern "system" fn wnd_proc(
                         return None;
                     }
                     // Clicked pet while menu was open -> close menu cleanly
-                    let pet = &mut app.pets[idx];
-                    pet.menu.close();
-                    pet.behavior.set_menu_open(false);
-                    pet.render_and_present(&mut app.assets, count, size);
+                    app.pets[idx].menu.close();
+                    app.pets[idx].behavior.set_menu_open(false);
+                    app.render_pet(idx);
                     app.update_timer_cadence();
                     return None;
                 }
@@ -759,7 +1164,6 @@ unsafe extern "system" fn wnd_proc(
                 let Some(idx) = app.pet_index_by_hwnd(hwnd) else {
                     return;
                 };
-                let count = app.prefs.pet_count;
                 let size = app.prefs.pet_size;
 
                 if app.pets[idx].is_dragging {
@@ -781,15 +1185,14 @@ unsafe extern "system" fn wnd_proc(
                     if dx.hypot(dy) >= threshold {
                         let tx = cursor.0 - press.grab_offset.0;
                         let ty = cursor.1 - press.grab_offset.1;
-                        let pet = &mut app.pets[idx];
-                        pet.is_dragging = true;
-                        pet.pending_single_click = None;
-                        pet.menu.close();
-                        pet.behavior.set_menu_open(false);
-                        pet.behavior.set_position(tx, ty);
-                        pet.behavior.handle_drag_start();
-                        pet.render_and_present(&mut app.assets, count, size);
-                        pet.move_window_only(true);
+                        app.pets[idx].is_dragging = true;
+                        app.pets[idx].pending_single_click = None;
+                        app.pets[idx].menu.close();
+                        app.pets[idx].behavior.set_menu_open(false);
+                        app.pets[idx].behavior.set_position(tx, ty);
+                        app.pets[idx].behavior.handle_drag_start();
+                        app.render_pet(idx);
+                        app.pets[idx].move_window_only(true);
                         app.update_timer_cadence();
                     }
                     return;
@@ -815,7 +1218,7 @@ unsafe extern "system" fn wnd_proc(
                     );
                     if app.pets[idx].menu.hovered != hovered {
                         app.pets[idx].menu.hovered = hovered;
-                        app.pets[idx].render_and_present(&mut app.assets, count, size);
+                        app.render_pet(idx);
                     }
                 }
             });
@@ -828,10 +1231,8 @@ unsafe extern "system" fn wnd_proc(
                 };
                 app.pets[idx].tracking_mouse = false;
                 if app.pets[idx].menu.open && app.pets[idx].menu.hovered.is_some() {
-                    let count = app.prefs.pet_count;
-                    let size = app.prefs.pet_size;
                     app.pets[idx].menu.hovered = None;
-                    app.pets[idx].render_and_present(&mut app.assets, count, size);
+                    app.render_pet(idx);
                 }
             });
             0
@@ -842,8 +1243,6 @@ unsafe extern "system" fn wnd_proc(
                 let Some(idx) = app.pet_index_by_hwnd(hwnd) else {
                     return;
                 };
-                let count = app.prefs.pet_count;
-                let size = app.prefs.pet_size;
 
                 let was_dragging = app.pets[idx].is_dragging;
                 let was_pending = app.pets[idx].pending_press.take().is_some();
@@ -855,7 +1254,7 @@ unsafe extern "system" fn wnd_proc(
                     let ph = app.pets[idx].phys_h();
                     let dpi = app.pets[idx].dpi_scale;
                     app.pets[idx].behavior.handle_drag_end(wa, pw, ph, dpi);
-                    app.pets[idx].render_and_present(&mut app.assets, count, size);
+                    app.render_pet(idx);
                     app.update_timer_cadence();
                     return;
                 }
@@ -871,7 +1270,7 @@ unsafe extern "system" fn wnd_proc(
                         app.pets[idx].last_click_at = None;
                         app.pets[idx].pending_single_click = None;
                         if app.pets[idx].behavior.handle_pet_double_click() {
-                            app.pets[idx].render_and_present(&mut app.assets, count, size);
+                            app.render_pet(idx);
                         }
                     } else {
                         app.pets[idx].last_click_at = Some(now);
@@ -890,8 +1289,6 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 };
                 if app.pets[idx].is_dragging {
-                    let count = app.prefs.pet_count;
-                    let size = app.prefs.pet_size;
                     app.pets[idx].is_dragging = false;
                     app.pets[idx].pending_press = None;
                     let wa = query_work_area_for_hwnd(hwnd);
@@ -899,7 +1296,7 @@ unsafe extern "system" fn wnd_proc(
                     let ph = app.pets[idx].phys_h();
                     let dpi = app.pets[idx].dpi_scale;
                     app.pets[idx].behavior.handle_drag_end(wa, pw, ph, dpi);
-                    app.pets[idx].render_and_present(&mut app.assets, count, size);
+                    app.render_pet(idx);
                     app.update_timer_cadence();
                 }
             });
@@ -916,28 +1313,32 @@ unsafe extern "system" fn wnd_proc(
                 ) {
                     return false;
                 }
-                let count = app.prefs.pet_count;
-                let size = app.prefs.pet_size;
 
                 if app.pets[idx].menu.open {
                     app.pets[idx].menu.close();
                     app.pets[idx].behavior.set_menu_open(false);
-                    app.pets[idx].render_and_present(&mut app.assets, count, size);
+                    app.render_pet(idx);
                     app.update_timer_cadence();
                     return false;
                 }
 
                 // Close any menu open on a sibling pet first
-                for (i, sibling) in app.pets.iter_mut().enumerate() {
-                    if i != idx && sibling.menu.close() {
-                        sibling.behavior.set_menu_open(false);
-                        sibling.render_and_present(&mut app.assets, count, size);
-                    }
+                let sibling_indices: Vec<usize> = app
+                    .pets
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, p)| i != idx && p.menu.open)
+                    .map(|(i, _)| i)
+                    .collect();
+                for si in sibling_indices {
+                    app.pets[si].menu.close();
+                    app.pets[si].behavior.set_menu_open(false);
+                    app.render_pet(si);
                 }
 
                 let wa = query_work_area_for_hwnd(hwnd);
-                let pet = &mut app.pets[idx];
-                let center_x = pet.behavior.pos_x + pet.phys_w() as f64 * 0.5;
+                let center_x =
+                    app.pets[idx].behavior.pos_x + app.pets[idx].phys_w() as f64 * 0.5;
                 let right_threshold = wa.left as f64 + wa.width() as f64 * 0.72;
                 let side = if center_x > right_threshold {
                     MenuSide::Left
@@ -945,9 +1346,9 @@ unsafe extern "system" fn wnd_proc(
                     MenuSide::Right
                 };
 
-                pet.menu.open_on(side);
-                pet.behavior.set_menu_open(true);
-                pet.render_and_present(&mut app.assets, count, size);
+                app.pets[idx].menu.open_on(side);
+                app.pets[idx].behavior.set_menu_open(true);
+                app.render_pet(idx);
                 app.update_timer_cadence();
                 true
             });
@@ -965,10 +1366,8 @@ unsafe extern "system" fn wnd_proc(
                         return;
                     };
                     if app.pets[idx].menu.close() {
-                        let count = app.prefs.pet_count;
-                        let size = app.prefs.pet_size;
                         app.pets[idx].behavior.set_menu_open(false);
-                        app.pets[idx].render_and_present(&mut app.assets, count, size);
+                        app.render_pet(idx);
                         app.update_timer_cadence();
                     }
                 });
@@ -982,10 +1381,8 @@ unsafe extern "system" fn wnd_proc(
                         return;
                     };
                     if app.pets[idx].menu.close() {
-                        let count = app.prefs.pet_count;
-                        let size = app.prefs.pet_size;
                         app.pets[idx].behavior.set_menu_open(false);
-                        app.pets[idx].render_and_present(&mut app.assets, count, size);
+                        app.render_pet(idx);
                         app.update_timer_cadence();
                     }
                 });
@@ -1000,15 +1397,12 @@ unsafe extern "system" fn wnd_proc(
                     return;
                 };
                 if new_dpi > 0.0 {
-                    let count = app.prefs.pet_count;
-                    let size = app.prefs.pet_size;
-                    let pet = &mut app.pets[idx];
-                    pet.rebuild_surface_for_dpi(new_dpi / 96.0);
+                    app.pets[idx].rebuild_surface_for_dpi(new_dpi / 96.0);
                     if !suggested.is_null() {
                         let rc = *suggested;
-                        pet.behavior.set_position(rc.left, rc.top);
+                        app.pets[idx].behavior.set_position(rc.left, rc.top);
                     }
-                    pet.render_and_present(&mut app.assets, count, size);
+                    app.render_pet(idx);
                 }
             });
             0
@@ -1048,6 +1442,10 @@ unsafe extern "system" fn wnd_proc(
                     app.pets.remove(idx);
                     if was_primary {
                         KillTimer(hwnd, TICK_TIMER_ID);
+                        if let Some(mut tray) = app.tray.take() {
+                            tray.remove();
+                        }
+                        app.release_mutex();
                         return true;
                     }
                 }
@@ -1065,16 +1463,39 @@ unsafe extern "system" fn wnd_proc(
 }
 
 pub fn run() {
+    updater::cleanup_old_binary_on_startup();
+    let is_updated_relaunch = std::env::args().any(|a| a == "--updated");
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-        // Native single-instance guard
+        // Native single-instance guard (retries briefly during seamless --updated relaunch)
         let mutex_wide = to_wide(MUTEX_NAME);
-        let mutex: HANDLE = CreateMutexW(null(), 0, mutex_wide.as_ptr());
-        if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+        let mut mutex: HANDLE = null_mut();
+        let max_attempts = if is_updated_relaunch { 40 } else { 1 };
+        let mut already_running = false;
+        for attempt in 0..max_attempts {
+            mutex = CreateMutexW(null(), 0, mutex_wide.as_ptr());
+            if !mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                if attempt + 1 < max_attempts {
+                    CloseHandle(mutex);
+                    mutex = null_mut();
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
+                }
+                already_running = true;
+            }
+            break;
+        }
+
+        if already_running {
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            }
             let class_wide = to_wide(WINDOW_CLASS);
             let existing = FindWindowW(class_wide.as_ptr(), null());
             if !existing.is_null() {
+                PostMessageW(existing, WM_SHOW_PETS, 0, 0);
                 SetWindowPos(
                     existing,
                     HWND_TOPMOST,
@@ -1087,7 +1508,6 @@ pub fn run() {
             }
             return;
         }
-        let _keep_mutex_alive = mutex;
 
         let hinstance = GetModuleHandleW(null());
         let class_wide = to_wide(WINDOW_CLASS);
@@ -1108,10 +1528,16 @@ pub fn run() {
         };
 
         if RegisterClassExW(&wc) == 0 {
+            if !mutex.is_null() {
+                CloseHandle(mutex);
+            }
             return;
         }
 
-        let app = AppState::new(hinstance);
+        let taskbar_msg_wide = to_wide("TaskbarCreated");
+        let taskbar_created_msg = RegisterWindowMessageW(taskbar_msg_wide.as_ptr());
+
+        let app = AppState::new(hinstance, taskbar_created_msg, mutex);
         let initial_count = app.prefs.pet_count;
         APP.with(|cell| {
             *cell.borrow_mut() = Some(app);
@@ -1122,10 +1548,31 @@ pub fn run() {
             spawn_slot_safe(slot, true);
         }
 
-        if let Some((primary, interval)) =
-            with_app(|app| app.primary_hwnd().map(|h| (h, app.timer_interval_ms))).flatten()
+        if let Some((primary, interval)) = with_app(|app| {
+            let primary = app.primary_hwnd()?;
+            app.tray = Some(TrayIcon::new(primary, hinstance));
+            Some((primary, app.timer_interval_ms))
+        })
+        .flatten()
         {
             SetTimer(primary, TICK_TIMER_ID, interval, None);
+
+            // Silent non-blocking update check a few seconds after launch
+            let delay_ms = if std::env::var("PEREPET_UPDATE_URL").is_ok() {
+                400
+            } else {
+                4500
+            };
+            let primary_raw = primary as usize;
+            let tx_opt = with_app(|app| app.update_tx.clone());
+            if let Some(tx) = tx_opt {
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    let res = updater::check_for_update();
+                    let _ = tx.send(UpdateEvent::CheckFinished(res));
+                    PostMessageW(primary_raw as HWND, WM_UPDATE_EVENT, 0, 0);
+                });
+            }
         }
 
         let mut msg: MSG = std::mem::zeroed();
@@ -1135,7 +1582,9 @@ pub fn run() {
         }
 
         APP.with(|cell| {
-            *cell.borrow_mut() = None;
+            if let Some(mut app) = cell.borrow_mut().take() {
+                app.release_mutex();
+            }
         });
     }
 }

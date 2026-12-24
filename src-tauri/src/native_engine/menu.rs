@@ -1,6 +1,7 @@
 use super::assets::{AssetBank, CharacterId, PetSize, CHARACTER_ORDER, STAGE_HEIGHT, STAGE_WIDTH};
 use super::canvas::PremulBgraCanvas;
 use super::font::{draw_back_arrow, draw_gear_icon, draw_text_logical, measure_text_logical};
+use super::updater::UpdateState;
 
 const COL_BG: (u8, u8, u8) = (0xFF, 0xF6, 0xE5);
 const COL_BORDER: (u8, u8, u8) = (0x3B, 0x23, 0x14);
@@ -10,6 +11,7 @@ const COL_BTN_HOVER: (u8, u8, u8) = (0xFF, 0xE7, 0xB8);
 const COL_BTN_SELECTED: (u8, u8, u8) = (0xF4, 0xCC, 0x7C);
 const COL_SELECTED_RIM: (u8, u8, u8) = (0x9C, 0x5E, 0x37);
 const COL_LABEL: (u8, u8, u8) = (0x78, 0x44, 0x25);
+const COL_BADGE: (u8, u8, u8) = (0xE0, 0x5A, 0x47);
 
 const MENU_WIDTH: f64 = 102.0;
 const MENU_BOTTOM_MARGIN: f64 = 12.0;
@@ -37,6 +39,8 @@ pub enum MenuAction {
     BackToPets,
     SetPetCount(u8),
     SetPetSize(PetSize),
+    ToggleAutostart,
+    CheckOrApplyUpdate,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -171,10 +175,10 @@ impl PetMenuState {
                 }
             }
             MenuView::Settings => {
-                // Header(18) + div(10) + PET(7+3+20=30) + div(10) + SIZE(7+3+20=30) + border+pad(12) = 110
-                let panel_h = 110.0;
-                let panel_y = STAGE_HEIGHT as f64 - MENU_BOTTOM_MARGIN - panel_h;
-                let mut cur_y = panel_y + BORDER + PAD;
+                // Compact 142px card cleanly fitting Header + PET + SIZE + STARTUP + UPDATE inside 164px stage
+                let panel_h = 142.0;
+                let panel_y = STAGE_HEIGHT as f64 - 10.0 - panel_h;
+                let mut cur_y = panel_y + BORDER + 3.0;
 
                 // Back button [<-] + SETTING title
                 items.push(MenuItemHit {
@@ -182,19 +186,19 @@ impl PetMenuState {
                         x: inner_x,
                         y: cur_y,
                         w: 20.0,
-                        h: 18.0,
+                        h: 17.0,
                     },
                     action: MenuAction::BackToPets,
                 });
-                labels.push((inner_x + 25.0, cur_y + 5.5, "SETTING", COL_BORDER));
+                labels.push((inner_x + 25.0, cur_y + 5.0, "SETTING", COL_BORDER));
 
-                cur_y += 18.0 + GAP;
+                cur_y += 17.0 + 3.0;
                 dividers_y.push(cur_y);
-                cur_y += DIVIDER_H + GAP;
+                cur_y += DIVIDER_H + 3.0;
 
                 // PET count section: 1 / 2 / 3
                 labels.push((inner_x + 1.0, cur_y, "PET", COL_LABEL));
-                cur_y += 7.0 + 3.0;
+                cur_y += 7.0 + 2.0;
                 for (i, count) in [1u8, 2, 3].into_iter().enumerate() {
                     let bx = inner_x + i as f64 * (28.0 + 3.0);
                     items.push(MenuItemHit {
@@ -202,19 +206,19 @@ impl PetMenuState {
                             x: bx,
                             y: cur_y,
                             w: 28.0,
-                            h: 20.0,
+                            h: 19.0,
                         },
                         action: MenuAction::SetPetCount(count),
                     });
                 }
 
-                cur_y += 20.0 + GAP;
+                cur_y += 19.0 + 3.0;
                 dividers_y.push(cur_y);
-                cur_y += DIVIDER_H + GAP;
+                cur_y += DIVIDER_H + 3.0;
 
                 // SIZE section: S / M / L
                 labels.push((inner_x + 1.0, cur_y, "SIZE", COL_LABEL));
-                cur_y += 7.0 + 3.0;
+                cur_y += 7.0 + 2.0;
                 for (i, size) in PetSize::ALL.into_iter().enumerate() {
                     let bx = inner_x + i as f64 * (28.0 + 3.0);
                     items.push(MenuItemHit {
@@ -222,11 +226,39 @@ impl PetMenuState {
                             x: bx,
                             y: cur_y,
                             w: 28.0,
-                            h: 20.0,
+                            h: 19.0,
                         },
                         action: MenuAction::SetPetSize(size),
                     });
                 }
+
+                cur_y += 19.0 + 3.0;
+                dividers_y.push(cur_y);
+                cur_y += DIVIDER_H + 3.0;
+
+                // Windows Startup toggle button
+                items.push(MenuItemHit {
+                    rect: LogicalRect {
+                        x: inner_x,
+                        y: cur_y,
+                        w: inner_w,
+                        h: 17.0,
+                    },
+                    action: MenuAction::ToggleAutostart,
+                });
+
+                cur_y += 17.0 + 3.0;
+
+                // 1-Click Update check / install button
+                items.push(MenuItemHit {
+                    rect: LogicalRect {
+                        x: inner_x,
+                        y: cur_y,
+                        w: inner_w,
+                        h: 17.0,
+                    },
+                    action: MenuAction::CheckOrApplyUpdate,
+                });
 
                 MenuLayout {
                     panel: LogicalRect {
@@ -267,6 +299,8 @@ impl PetMenuState {
         active_char: CharacterId,
         active_count: u8,
         active_size: PetSize,
+        autostart_enabled: bool,
+        update_state: &UpdateState,
     ) {
         if !self.open {
             return;
@@ -299,6 +333,8 @@ impl PetMenuState {
                 MenuAction::SelectCharacter(id) => id == active_char,
                 MenuAction::SetPetCount(c) => c == active_count,
                 MenuAction::SetPetSize(s) => s == active_size,
+                MenuAction::ToggleAutostart => autostart_enabled,
+                MenuAction::CheckOrApplyUpdate => update_state.available_version().is_some(),
                 MenuAction::OpenSettings | MenuAction::BackToPets => false,
             };
             let is_hovered = self.hovered == Some(item.action);
@@ -343,6 +379,10 @@ impl PetMenuState {
                         1.0,
                         COL_BORDER,
                     );
+                    // Gentle cozy notification dot when a newer version is ready!
+                    if update_state.available_version().is_some() {
+                        canvas.fill_rect_logical(r.x + r.w - 8.0, r.y + 4.0, 4.0, 4.0, COL_BADGE);
+                    }
                 }
                 MenuAction::BackToPets => {
                     draw_back_arrow(
@@ -371,6 +411,50 @@ impl PetMenuState {
                 }
                 MenuAction::SetPetSize(s) => {
                     let txt = s.short_label();
+                    let (tw, th) = measure_text_logical(txt, 1.0);
+                    draw_text_logical(
+                        canvas,
+                        txt,
+                        r.x + (r.w - tw) * 0.5,
+                        r.y + (r.h - th) * 0.5,
+                        1.0,
+                        COL_BORDER,
+                    );
+                }
+                MenuAction::ToggleAutostart => {
+                    let txt = if autostart_enabled {
+                        "STARTUP: ON"
+                    } else {
+                        "STARTUP: OFF"
+                    };
+                    let (tw, th) = measure_text_logical(txt, 1.0);
+                    draw_text_logical(
+                        canvas,
+                        txt,
+                        r.x + (r.w - tw) * 0.5,
+                        r.y + (r.h - th) * 0.5,
+                        1.0,
+                        COL_BORDER,
+                    );
+                }
+                MenuAction::CheckOrApplyUpdate => {
+                    let owned_label;
+                    let txt: &str = match update_state {
+                        UpdateState::Idle => "CHECK UPDATE",
+                        UpdateState::Checking => "CHECKING...",
+                        UpdateState::UpToDate => "UP TO DATE!",
+                        UpdateState::Available { version, .. } => {
+                            let candidate = format!("UPDATE {version}");
+                            if candidate.len() <= 13 {
+                                owned_label = candidate;
+                                owned_label.as_str()
+                            } else {
+                                "UPDATE NOW!"
+                            }
+                        }
+                        UpdateState::Downloading => "UPDATING...",
+                        UpdateState::Failed(_) => "UPDATE ERR",
+                    };
                     let (tw, th) = measure_text_logical(txt, 1.0);
                     draw_text_logical(
                         canvas,

@@ -6,6 +6,12 @@ pub mod menu;
 pub mod prefs;
 
 #[cfg(target_os = "windows")]
+pub mod autostart;
+#[cfg(target_os = "windows")]
+pub mod tray;
+#[cfg(target_os = "windows")]
+pub mod updater;
+#[cfg(target_os = "windows")]
 pub mod win32_pet;
 
 pub fn run() {
